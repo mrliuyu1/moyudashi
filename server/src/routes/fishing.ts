@@ -420,6 +420,62 @@ interface CastStaticCache {
   gearTemplates: (typeof schema.gearTemplates.$inferSelect)[];
 }
 
+interface OfflineCastContext {
+  player: typeof schema.players.$inferSelect;
+  baits: Map<string, typeof schema.playerBaits.$inferSelect>;
+  dirtyBaits: Set<string>;
+  playerBuffs: any[];
+  globalBuffs: any[];
+  reincEffects: Record<string, number>;
+  guideCharges: number;
+  membership: any;
+  guildBoosts: any[];
+  guildTotems: any[];
+  partyMember: any;
+  boat: any;
+  crewMembers: any[];
+  boatDefinitions: any[];
+}
+
+/** Transaction-local inputs for a whole offline batch; no state is shared between players or requests. */
+async function loadOfflineCastContextTx(tx: any, playerId: string, biomeId: string, player: typeof schema.players.$inferSelect): Promise<OfflineCastContext> {
+  const [baits, playerBuffs, globalBuffs, settings, gear, membershipRows, partyRows, guideCharges] = await Promise.all([
+    tx.select().from(schema.playerBaits).where(eq(schema.playerBaits.playerId, playerId)).for('update'),
+    tx.select().from(schema.playerBuffs).where(eq(schema.playerBuffs.playerId, playerId)),
+    tx.select().from(schema.globalBuffs),
+    tx.select().from(schema.globalSettings).where(eq(schema.globalSettings.key, `reincarnation:${playerId}`)),
+    tx.select().from(schema.gearItems).where(and(eq(schema.gearItems.ownerId, playerId), eq(schema.gearItems.isEquipped, true))),
+    tx.select().from(schema.guildMembers).where(eq(schema.guildMembers.playerId, playerId)),
+    tx.select().from(schema.partyBoatMembers).where(eq(schema.partyBoatMembers.playerId, playerId)),
+    loadArcaneGuideCharges(playerId, tx),
+  ]);
+  const magicStone = extractMagicStoneBonuses(gear);
+  const membership = membershipRows[0] ?? null, partyMember = partyRows[0] ?? null;
+  const [guildBoosts, guildTotems, boatRows] = await Promise.all([
+    membership ? tx.select().from(schema.guildBoosts).where(and(eq(schema.guildBoosts.guildId, membership.guildId), eq(schema.guildBoosts.type, biomeId))) : [],
+    membership ? tx.select().from(schema.guildTotems).where(and(eq(schema.guildTotems.guildId, membership.guildId), eq(schema.guildTotems.type, 'experience'))) : [],
+    partyMember ? tx.select().from(schema.partyBoats).where(eq(schema.partyBoats.id, partyMember.boatId)) : [],
+  ]);
+  const boat = boatRows[0] ?? null;
+  const [crewMembers, boatDefinitions] = boat ? await Promise.all([
+    tx.select({ playerId: schema.partyBoatMembers.playerId, currentBiomeId: schema.players.currentBiomeId })
+      .from(schema.partyBoatMembers).innerJoin(schema.players, eq(schema.players.id, schema.partyBoatMembers.playerId))
+      .where(eq(schema.partyBoatMembers.boatId, boat.id)),
+    tx.select().from(schema.boatDefinitions).where(eq(schema.boatDefinitions.id, boat.boatDefinitionId)),
+  ]) : [[], []];
+  return { player: { ...player }, baits: new Map(baits.map((row: any) => [row.baitId, { ...row }])), dirtyBaits: new Set(),
+    playerBuffs, globalBuffs, reincEffects: reincarnationTalentEffects(settings[0]?.value?.ranks ?? { origin: 1 }, magicStone.equipmentRanks),
+    guideCharges, membership, guildBoosts, guildTotems, partyMember, boat, crewMembers, boatDefinitions };
+}
+
+async function saveOfflineCastBaitsTx(tx: any, playerId: string, batch: OfflineCastContext) {
+  for (const baitId of batch.dirtyBaits) {
+    const row = batch.baits.get(baitId)!;
+    await tx.update(schema.playerBaits).set({ quantity: row.quantity })
+      .where(and(eq(schema.playerBaits.playerId, playerId), eq(schema.playerBaits.baitId, baitId)));
+  }
+}
+
 async function loadCastStaticCacheTx(tx: any, biomeId: string): Promise<CastStaticCache> {
   const [biomeRows, weatherRows, baitRows, rodRows, fishRows, gearTemplates] = await Promise.all([
     tx.select().from(schema.biomes).where(eq(schema.biomes.id, biomeId)),
@@ -590,6 +646,7 @@ async function settleDueCastsTx(
   playerId: string,
   run: typeof schema.fishingRuns.$inferSelect,
   castInterval: number,
+  preserveOfflineResults = false,
 ): Promise<{ updatedRun: typeof schema.fishingRuns.$inferSelect; newResults: any[] }> {
   const now = Date.now();
   const lastSync = run.lastSyncAt.getTime();
@@ -626,11 +683,13 @@ async function settleDueCastsTx(
     mapDirectGoldBonusBasisPoints: Number(liveBiome.directGoldBonusBasisPoints ?? 0),
   };
 
+  const batchContext = await loadOfflineCastContextTx(tx, playerId, biomeId, liveCtx.player);
+
   const results: any[] = [];
   let exp = 0, fishQty = 0, relics = 0, chests = 0, gearCount = 0, partyExp = 0;
 
   for (let i = 0; i < targetCasts; i++) {
-    const result = await rollCastTx(tx, playerId, run, snapshot, cache, 'offline', pityState, pityReductionPercent);
+    const result = await rollCastTx(tx, playerId, run, snapshot, cache, 'offline', pityState, pityReductionPercent, batchContext);
     if (!result) break;
     results.push(result);
     exp += result.experience ?? 0;
@@ -640,6 +699,8 @@ async function settleDueCastsTx(
     chests += result.chests ?? 0;
     gearCount += result.gearCount ?? 0;
   }
+
+  await saveOfflineCastBaitsTx(tx, playerId, batchContext);
 
   const actualCasts = results.length;
   if (actualCasts <= 0) {
@@ -654,6 +715,11 @@ async function settleDueCastsTx(
   const existingResults = (run.results as any[]) ?? [];
   snapshot.batchCasts = Math.max(Number(snapshot.batchCasts ?? 0), existingResults.length, run.totalCasts - run.remainingCasts) + actualCasts;
   const nextCastAt = ended ? null : new Date(baseNext + actualCasts * castInterval);
+  const retainedResults = [...existingResults, ...results];
+  // Other pages retain all unreported offline catches until the fishing response delivers their full summary.
+  if (!preserveOfflineResults && snapshot.pendingOfflineAfterCast === undefined) {
+    retainedResults.splice(0, Math.max(0, retainedResults.length - 200));
+  }
 
   const [updated] = await tx.update(schema.fishingRuns)
     .set({
@@ -664,7 +730,7 @@ async function settleDueCastsTx(
       endedAt: ended ? new Date(now) : undefined,
       endReason: ended ? 'batch_completed' : undefined,
       snapshot,
-      results: [...existingResults, ...results],
+      results: retainedResults,
       batchGold: Number(run.batchGold) + gold,
       batchExperience: Number(run.batchExperience) + exp,
       batchFishQuantity: Number(run.batchFishQuantity) + fishQty,
@@ -771,7 +837,7 @@ export async function settlePlayerDueCastsNow(playerId: string): Promise<number>
     const castInterval = run.cycleDurationMs || 6000;
 
     if (run.mode === 'offline' || Date.now() - run.lastSyncAt.getTime() > OFFLINE_AFTER_MS) {
-      const { updatedRun, newResults } = await settleDueCastsTx(tx, playerId, run, castInterval);
+      const { updatedRun, newResults } = await settleDueCastsTx(tx, playerId, run, castInterval, true);
       if (!newResults.length) return 0;
       const snapshot: any = { ...(updatedRun.snapshot ?? {}) };
       snapshot.pendingOfflineAfterCast ??= Math.max(Number((run.snapshot as any)?.batchCasts ?? 0), (run.results ?? []).length, run.totalCasts - run.remainingCasts);
@@ -803,10 +869,11 @@ async function rollCastTx(
   mode: string,
   pityState?: PlayerPityState,
   pityReductionPercent = 0,
+  batch?: OfflineCastContext,
 ): Promise<any | null> {
   const biomeId = snapshot.biomeId ?? run.biomeId;
   const weatherId = snapshot.weatherId ?? 'clear';
-  const playerRow = (await tx.select().from(schema.players).where(eq(schema.players.id, playerId)))[0];
+  const playerRow = batch?.player ?? (await tx.select().from(schema.players).where(eq(schema.players.id, playerId)))[0];
   if (!playerRow) return null;
 
   let selectedBaitId: string = playerRow.selectedBaitId || snapshot.selectedBaitId || 'bait_basic';
@@ -827,19 +894,30 @@ async function rollCastTx(
   let baitFallback: { fromBaitId: string; toBaitId: string } | null = null;
 
   if (bait && !bait.isUnlimited) {
-    const consumed = await tx.update(schema.playerBaits)
-      .set({ quantity: sql`${schema.playerBaits.quantity} - 1` })
-      .where(and(
-        eq(schema.playerBaits.playerId, playerId),
-        eq(schema.playerBaits.baitId, bait.id),
-        sql`${schema.playerBaits.quantity} > 0`,
-      ))
-      .returning();
+    const batchBait = batch?.baits.get(bait.id);
+    let consumed = false;
+    if (batch) {
+      if (batchBait && batchBait.quantity > 0) {
+        batchBait.quantity -= 1;
+        batch.dirtyBaits.add(bait.id);
+        consumed = true;
+      }
+    } else {
+      const consumedRows = await tx.update(schema.playerBaits)
+        .set({ quantity: sql`${schema.playerBaits.quantity} - 1` })
+        .where(and(
+          eq(schema.playerBaits.playerId, playerId),
+          eq(schema.playerBaits.baitId, bait.id),
+          sql`${schema.playerBaits.quantity} > 0`,
+        ))
+        .returning();
+      consumed = consumedRows.length > 0;
+    }
 
-    if (consumed.length > 0) {
+    if (consumed) {
       baitCost = bait.unitPrice;
     } else {
-      const pb = (await tx.select().from(schema.playerBaits).where(and(
+      const pb = batch ? batchBait : (await tx.select().from(schema.playerBaits).where(and(
         eq(schema.playerBaits.playerId, playerId),
         eq(schema.playerBaits.baitId, bait.id),
       )))[0];
@@ -854,18 +932,26 @@ async function rollCastTx(
           .returning({ gold: schema.players.gold });
 
         if (deducted.length > 0) {
-          const [refilledRow] = await tx.insert(schema.playerBaits).values({
-            playerId,
-            baitId: bait.id,
-            quantity: qty - 1,
-            autoRefill: true,
-            autoRefillQuantity: qty,
-          }).onConflictDoUpdate({
-            target: [schema.playerBaits.playerId, schema.playerBaits.baitId],
-            set: { quantity: sql`${schema.playerBaits.quantity} + ${qty - 1}` },
-          }).returning();
+          let remainingQuantity: number;
+          if (batch && pb) {
+            pb.quantity += qty - 1;
+            batch.dirtyBaits.add(bait.id);
+            remainingQuantity = pb.quantity;
+          } else {
+            const [refilledRow] = await tx.insert(schema.playerBaits).values({
+              playerId,
+              baitId: bait.id,
+              quantity: qty - 1,
+              autoRefill: true,
+              autoRefillQuantity: qty,
+            }).onConflictDoUpdate({
+              target: [schema.playerBaits.playerId, schema.playerBaits.baitId],
+              set: { quantity: sql`${schema.playerBaits.quantity} + ${qty - 1}` },
+            }).returning();
+            remainingQuantity = Number(refilledRow?.quantity ?? (qty - 1));
+          }
           baitCost = bait.unitPrice;
-          baitAutoRefill = { baitId: bait.id, remainingQuantity: Number(refilledRow?.quantity ?? (qty - 1)) };
+          baitAutoRefill = { baitId: bait.id, remainingQuantity };
           refilledAndConsumed = true;
         }
       }
@@ -877,6 +963,7 @@ async function rollCastTx(
         bait = cache.baits.get('bait_basic') ?? bait;
         baitFallback = { fromBaitId, toBaitId: 'bait_basic' };
         await tx.update(schema.players).set({ selectedBaitId: 'bait_basic' }).where(eq(schema.players.id, playerId));
+        if (batch) batch.player.selectedBaitId = 'bait_basic';
       }
     }
   }
@@ -888,7 +975,7 @@ async function rollCastTx(
     endurance: playerRow.baseEndurance,
   };
   const nowDate = new Date();
-  const [activePlayerBuffRows, activeGlobalBuffRows] = await Promise.all([
+  const [activePlayerBuffRows, activeGlobalBuffRows] = batch ? [batch.playerBuffs, batch.globalBuffs] : await Promise.all([
     tx.select().from(schema.playerBuffs).where(eq(schema.playerBuffs.playerId, playerId)),
     tx.select().from(schema.globalBuffs),
   ]);
@@ -917,13 +1004,15 @@ async function rollCastTx(
     weatherGearMultiplier: w?.gearCategoryMultiplier ?? 1,
     weatherRelicMultiplier: w?.relicCategoryMultiplier ?? 1,
   });
-  const [reincSettingRows, playerGearRows] = await Promise.all([
+  const [reincSettingRows, playerGearRows] = batch ? [[], []] : await Promise.all([
     tx.select().from(schema.globalSettings).where(eq(schema.globalSettings.key, `reincarnation:${playerId}`)),
-    tx.select().from(schema.gearItems).where(eq(schema.gearItems.ownerId, playerId)),
+    tx.select().from(schema.gearItems).where(and(
+      eq(schema.gearItems.ownerId, playerId), eq(schema.gearItems.isEquipped, true),
+    )),
   ]);
   const reincSettingRow = reincSettingRows[0];
   const magicStone = extractMagicStoneBonuses(playerGearRows);
-  const reincEffects = reincarnationTalentEffects(((reincSettingRow?.value as any)?.ranks) ?? { origin: 1 }, magicStone.equipmentRanks);
+  const reincEffects = batch?.reincEffects ?? reincarnationTalentEffects(((reincSettingRow?.value as any)?.ranks) ?? { origin: 1 }, magicStone.equipmentRanks);
   const weatherMultipliers: Record<string, number> = { ...((w?.rarityMultipliers ?? {}) as Record<string, number>) };
   if (weatherId !== 'arcane_surge' && Number(reincEffects.quiet_mystery_weight ?? 0) > 0) {
     weatherMultipliers.arcane = (weatherMultipliers.arcane ?? 1) * (1 + Number(reincEffects.quiet_mystery_weight) / 100);
@@ -959,12 +1048,13 @@ async function rollCastTx(
   }
 
   // 奥秘指引：使用道具后，接下来的抛竿强制产出奥秘品质鱼
-  const arcaneGuideCharges = await loadArcaneGuideCharges(playerId, tx);
+  const arcaneGuideCharges = batch?.guideCharges ?? await loadArcaneGuideCharges(playerId, tx);
   const arcaneFishAvailable = (cache.fishByBiomeRarity.get(`${biomeId}:arcane`)?.length ?? 0) > 0;
   const forcedByArcaneGuide = arcaneGuideCharges > 0 && arcaneFishAvailable;
   if (forcedByArcaneGuide) {
     rarity = 'arcane';
     await consumeArcaneGuideCharge(playerId, tx);
+    if (batch) batch.guideCharges = Math.max(0, batch.guideCharges - 1);
   }
 
   let forcedPityRarity: 'exotic' | 'arcane' | null = null;
@@ -1148,9 +1238,9 @@ async function rollCastTx(
   }
   let guildTotemXpBp = Number(effects.guild?.experienceBonusBasisPoints ?? 0);
   let guildBiomeXpBp = 0;
-  const membershipRow = (await tx.select().from(schema.guildMembers).where(eq(schema.guildMembers.playerId, playerId)))[0];
+  const membershipRow = batch ? batch.membership : (await tx.select().from(schema.guildMembers).where(eq(schema.guildMembers.playerId, playerId)))[0];
   if (membershipRow) {
-    const [boostRows, totemRows] = await Promise.all([
+    const [boostRows, totemRows] = batch ? [batch.guildBoosts, batch.guildTotems] : await Promise.all([
       tx.select().from(schema.guildBoosts).where(and(eq(schema.guildBoosts.guildId, membershipRow.guildId), eq(schema.guildBoosts.type, biomeId))),
       tx.select().from(schema.guildTotems).where(and(eq(schema.guildTotems.guildId, membershipRow.guildId), eq(schema.guildTotems.type, 'experience'))),
     ]);
@@ -1181,16 +1271,16 @@ async function rollCastTx(
   let effectiveCrewCount = 1;
   let partyBonusBasisPoints = 0;
   let partyBonusExperience = 0;
-  const partyMemberRow = (await tx.select().from(schema.partyBoatMembers).where(eq(schema.partyBoatMembers.playerId, playerId)))[0];
+  const partyMemberRow = batch ? batch.partyMember : (await tx.select().from(schema.partyBoatMembers).where(eq(schema.partyBoatMembers.playerId, playerId)))[0];
   if (partyMemberRow) {
-    const boatRow = (await tx.select().from(schema.partyBoats).where(eq(schema.partyBoats.id, partyMemberRow.boatId)))[0];
+    const boatRow = batch ? batch.boat : (await tx.select().from(schema.partyBoats).where(eq(schema.partyBoats.id, partyMemberRow.boatId)))[0];
     const boatActive = !!boatRow && boatRow.status === 'active' && (
       boatRow.isPermanent
         ? (!boatRow.maintenanceDueAt || new Date(boatRow.maintenanceDueAt) > nowDate)
         : (!boatRow.rentalEndsAt || new Date(boatRow.rentalEndsAt) > nowDate)
     );
     if (boatActive && boatRow.biomeId === biomeId) {
-      const [crewMembers, boatDefRows] = await Promise.all([
+      const [crewMembers, boatDefRows] = batch ? [batch.crewMembers, batch.boatDefinitions] : await Promise.all([
         tx.select({
           playerId: schema.partyBoatMembers.playerId,
           currentBiomeId: schema.players.currentBiomeId,
@@ -1500,19 +1590,20 @@ async function applyCastRewardsTx(tx: any, playerId: string, results: any[]) {
     },
   });
 
-  // First-time rarity milestones
+  // Only the first catch of each rarity can fill a missing milestone in this batch.
+  const firstRarities = new Map<string, Date>();
   for (const r of results) {
-    if (r.kind === 'fish') {
-      if (r.rarity === 'legendary') {
-        await tx.update(schema.playerStats).set({ firstLegendaryAt: sql`COALESCE(${schema.playerStats.firstLegendaryAt}, ${new Date(r.caughtAt)})` }).where(eq(schema.playerStats.playerId, playerId));
-      } else if (r.rarity === 'mythic') {
-        await tx.update(schema.playerStats).set({ firstMythicAt: sql`COALESCE(${schema.playerStats.firstMythicAt}, ${new Date(r.caughtAt)})` }).where(eq(schema.playerStats.playerId, playerId));
-      } else if (r.rarity === 'exotic') {
-        await tx.update(schema.playerStats).set({ firstExoticAt: sql`COALESCE(${schema.playerStats.firstExoticAt}, ${new Date(r.caughtAt)})` }).where(eq(schema.playerStats.playerId, playerId));
-      } else if (r.rarity === 'arcane') {
-        await tx.update(schema.playerStats).set({ firstArcaneAt: sql`COALESCE(${schema.playerStats.firstArcaneAt}, ${new Date(r.caughtAt)})` }).where(eq(schema.playerStats.playerId, playerId));
-      }
+    if (r.kind === 'fish' && ['legendary', 'mythic', 'exotic', 'arcane'].includes(r.rarity) && !firstRarities.has(r.rarity)) {
+      firstRarities.set(r.rarity, new Date(r.caughtAt));
     }
+  }
+  if (firstRarities.size) {
+    await tx.update(schema.playerStats).set({
+      ...(firstRarities.has('legendary') ? { firstLegendaryAt: sql`COALESCE(${schema.playerStats.firstLegendaryAt}, ${firstRarities.get('legendary')})` } : {}),
+      ...(firstRarities.has('mythic') ? { firstMythicAt: sql`COALESCE(${schema.playerStats.firstMythicAt}, ${firstRarities.get('mythic')})` } : {}),
+      ...(firstRarities.has('exotic') ? { firstExoticAt: sql`COALESCE(${schema.playerStats.firstExoticAt}, ${firstRarities.get('exotic')})` } : {}),
+      ...(firstRarities.has('arcane') ? { firstArcaneAt: sql`COALESCE(${schema.playerStats.firstArcaneAt}, ${firstRarities.get('arcane')})` } : {}),
+    }).where(eq(schema.playerStats.playerId, playerId));
   }
 
   if (artifactLevelsGained > 0) {
@@ -1645,9 +1736,13 @@ async function scoreTournamentCatchesTx(tx: any, playerId: string, results: any[
       .where(eq(schema.tournamentRegistrations.id, registration.id))
       .returning({ id: schema.tournamentRegistrations.id });
     if (!updated) continue;
-    for (const event of events) {
-      await tx.insert(schema.tournamentCatchEvents).values(event);
-    }
+    await insertTournamentCatchEventsTx(tx, events);
+  }
+}
+
+async function insertTournamentCatchEventsTx(tx: any, events: (typeof schema.tournamentCatchEvents.$inferInsert)[]) {
+  for (let offset = 0; offset < events.length; offset += 500) {
+    await tx.insert(schema.tournamentCatchEvents).values(events.slice(offset, offset + 500));
   }
 }
 
@@ -2177,7 +2272,7 @@ export async function summarizeSettlement(results: any[], mode: 'online' | 'offl
     baitConsumed,
     ...(latestAutoRefill ? { baitAutoRefill: latestAutoRefill } : {}),
     ...(latestBaitFallback ? { baitFallback: latestBaitFallback } : {}),
-    recentResults: results,
+    recentResults: results.slice(-200),
     appliedBuffs: [],
   };
 }
@@ -2190,8 +2285,12 @@ function emptySummary() {
 }
 
 export async function buildFishingState(playerId: string, run: any, settlementOverride?: any, conn: any = db) {
-  const extras = await fishingExtras(playerId, conn);
-  const playerRow = (await conn.select().from(schema.players).where(eq(schema.players.id, playerId)))[0];
+  // One fresh context supplies both the run's totals and the complete player stat breakdown.
+  const [extras, context] = await Promise.all([
+    fishingExtras(playerId, conn),
+    loadPlayerContext(playerId, conn).catch(() => null),
+  ]);
+  const playerRow = context?.player ?? (await conn.select().from(schema.players).where(eq(schema.players.id, playerId)))[0];
   const results: any[] = run?.results ?? [];
   const batchNonTaxableGold = Number(run?.snapshot?.batchNonTaxableGold ?? 0);
   const lastResult = results[results.length - 1] ?? null;
@@ -2276,7 +2375,7 @@ export async function buildFishingState(playerId: string, run: any, settlementOv
       lastSyncAt: run.lastSyncAt?.toISOString?.() ?? run.lastSyncAt ?? null,
       nextCastAt: run.nextCastAt?.toISOString?.() ?? null,
       effects: liveEffects,
-      stats: await resolveRunStats(playerId, run, conn),
+      stats: await resolveRunStats(playerId, run, conn, context),
       snapshotKey: `v1:${run.snapshotKey || 'A0'}`,
       snapshot: run.snapshot,
     } : null,
@@ -2314,7 +2413,7 @@ export async function buildFishingState(playerId: string, run: any, settlementOv
       bonusItems: [],
       relics: 0,
       baitConsumed: [],
-      recentResults: run?.results ?? [],
+      recentResults: results.slice(-200),
       appliedBuffs: [],
     },
     partyTravelNotice: null,
@@ -2328,12 +2427,7 @@ export async function buildFishingState(playerId: string, run: any, settlementOv
       acknowledgedGoldPenaltyTotal: playerRow.acknowledgedGoldPenaltyTotal,
       // 实时属性（完整结构）随同步回传，避免钓鱼页停留在旧快照；
       // 必须回传完整 stats（含 base/rod/gear 等），部分字段会覆盖会话结构导致属性面板崩溃
-      stats: await (async () => {
-        try {
-          const c = await loadPlayerContext(playerId, conn);
-          return c.stats;
-        } catch { return undefined; }
-      })(),
+      stats: context?.stats,
     } : null,
     serverTime: new Date().toISOString(),
   };
@@ -2384,9 +2478,10 @@ function normalizeRunEffects(e: any) {
   };
 }
 
-async function resolveRunStats(playerId: string, run: any, conn: any = db) {
+async function resolveRunStats(playerId: string, run: any, conn: any = db, context?: FullPlayerContext | null) {
   try {
-    const ctx = await loadPlayerContext(playerId, conn);
+    const ctx = context === undefined ? await loadPlayerContext(playerId, conn) : context;
+    if (!ctx) throw new Error('Player context unavailable');
     const t = ctx.stats.total;
     return { strength: num(t.strength), intelligence: num(t.intelligence), luck: num(t.luck), endurance: num(t.endurance) };
   } catch {

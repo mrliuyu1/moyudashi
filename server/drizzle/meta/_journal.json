@@ -183,6 +183,13 @@
       "when": 1796624400000,
       "tag": "0025_mastery_gold_purchases",
       "breakpoints": true
+    },
+    {
+      "idx": 26,
+      "version": "7",
+      "when": 1796628000000,
+      "tag": "0026_equipped_gear_index",
+      "breakpoints": true
     }
   ]
 }

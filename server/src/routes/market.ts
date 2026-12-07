@@ -19,6 +19,7 @@ import { withPlayerLock } from '../services/playerLock.js';
 import { filteredMarketOrders } from '../services/marketOrderFilters.js';
 import { BOSS_COLLECTIONS } from '../config/worldBossCollections.js';
 import {
+  OFFICIAL_BUYBACK_ENABLED,
   OFFICIAL_BUYBACK_DISPLAY_QUANTITY,
   ensureOfficialBuybackPlayerId,
   getOfficialFishBuybackPrice,
@@ -591,7 +592,7 @@ export async function registerMarketRoutes(app: FastifyInstance) {
     };
   });
 
-  if (process.env.NODE_ENV !== 'test') {
+  if (OFFICIAL_BUYBACK_ENABLED && process.env.NODE_ENV !== 'test') {
     setTimeout(() => {
       sweepOfficialFishBuyback().catch((err) => {
         console.error('[market] initial official buyback sweep failed', err);
@@ -925,6 +926,7 @@ async function matchFishBook(fishId: string): Promise<(typeof schema.marketTrade
 }
 
 export async function sweepOfficialFishBuyback(): Promise<number> {
+  if (!OFFICIAL_BUYBACK_ENABLED) return 0;
   const candidates = await db
     .select({ fishId: schema.marketOrders.fishId })
     .from(schema.marketOrders)

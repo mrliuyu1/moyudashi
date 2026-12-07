@@ -177,7 +177,7 @@ export const gearItems = pgTable('gear_items', {
   generationVersion: varchar('generation_version', { length: 16 }).notNull().default('gear-v2'),
   acquiredAt: timestamp('acquired_at').notNull().defaultNow(),
   updatedAt: timestamp('updated_at').notNull().defaultNow(),
-});
+}, (t) => [index('gear_items_equipped_owner_idx').on(t.ownerId).where(sql`${t.isEquipped} = true`)]);
 
 export const chests = pgTable('chests', {
   id: varchar('id', { length: 64 }).primaryKey(),

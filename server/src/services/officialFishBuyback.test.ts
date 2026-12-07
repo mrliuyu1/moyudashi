@@ -3,7 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import {
-  OFFICIAL_BUYBACK_DISPLAY_QUANTITY,
+  OFFICIAL_BUYBACK_ENABLED,
   getOfficialFishBuybackPrice,
   isOfficialBuybackRarity,
   mergeOfficialBuybackIntoLevels,
@@ -11,85 +11,38 @@ import {
 } from './officialFishBuyback.js';
 
 describe('official fish buyback', () => {
-  it('applies 3x standard price only to exotic and arcane fish with positive sellPrice', () => {
-    for (const rarity of ['common', 'uncommon', 'fine', 'rare', 'epic', 'legendary', 'mythic']) {
+  it('disables official buyback quotes for every rarity', () => {
+    expect(OFFICIAL_BUYBACK_ENABLED).toBe(false);
+    for (const rarity of ['common', 'uncommon', 'fine', 'rare', 'epic', 'legendary', 'mythic', 'exotic', 'arcane']) {
       expect(isOfficialBuybackRarity(rarity)).toBe(false);
       expect(getOfficialFishBuybackPrice({ rarity, sellPrice: 100_000 })).toBeNull();
     }
-
-    expect(isOfficialBuybackRarity('exotic')).toBe(true);
-    expect(isOfficialBuybackRarity('arcane')).toBe(true);
-    expect(getOfficialFishBuybackPrice({ rarity: 'exotic', sellPrice: 200_000 })).toBe(600_000);
-    expect(getOfficialFishBuybackPrice({ rarity: 'arcane', sellPrice: 1_000_000 })).toBe(3_000_000);
-    expect(getOfficialFishBuybackPrice({ rarity: 'exotic', sellPrice: 0 })).toBeNull();
-    expect(getOfficialFishBuybackPrice({ rarity: 'arcane', sellPrice: -10 })).toBeNull();
+    expect(getOfficialFishBuybackPrice(null)).toBeNull();
   });
 
-  it('covers all exotic and arcane fish in content.json at 3x sellPrice', () => {
+  it('does not provide a system bid for any existing fish', () => {
     const contentPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../seed/content.json');
     const content = JSON.parse(readFileSync(contentPath, 'utf8')) as {
       fish: Array<{ id: string; rarity: string; sellPrice: number }>;
     };
-    const eligible = content.fish.filter((f) => getOfficialFishBuybackPrice(f) !== null);
-    const exoticCount = eligible.filter((f) => f.rarity === 'exotic').length;
-    const arcaneCount = eligible.filter((f) => f.rarity === 'arcane').length;
-
-    expect(exoticCount).toBe(85);
-    expect(arcaneCount).toBe(85);
-    expect(eligible.length).toBe(170);
-    for (const fish of eligible) {
-      expect(getOfficialFishBuybackPrice(fish)).toBe(fish.sellPrice * 3);
-    }
+    expect(content.fish.filter(fish => getOfficialFishBuybackPrice(fish) !== null)).toEqual([]);
   });
 
-  it('merges official buyback into order book levels without duplicate unitPrice keys', () => {
-    const arcaneFish = { rarity: 'arcane', sellPrice: 1_000_000 };
-
-    // Empty book gets official bid
-    expect(mergeOfficialBuybackIntoLevels(arcaneFish, [], { includeMyOrderIds: true })).toEqual([
-      {
-        unitPrice: 3_000_000,
-        quantity: OFFICIAL_BUYBACK_DISPLAY_QUANTITY,
-        orderCount: 1,
-        myOrderIds: [],
-        isOfficialBuyback: true,
-      },
+  it('keeps real player bids without adding the virtual 100,000 quantity', () => {
+    const fish = { rarity: 'arcane', sellPrice: 1_700_000 };
+    expect(mergeOfficialBuybackIntoLevels(fish, [], { includeMyOrderIds: true })).toEqual([]);
+    expect(mergeOfficialBuybackIntoLevels(fish, [
+      { unitPrice: 5_100_000, quantity: 2, orderCount: 1, myOrderIds: ['player-a'] },
+      { unitPrice: 3_000_000, quantity: 7, orderCount: 1, myOrderIds: ['player-b'] },
+      { unitPrice: 5_100_000, quantity: 3, orderCount: 1, myOrderIds: ['player-c'] },
+    ], { includeMyOrderIds: true })).toEqual([
+      { unitPrice: 5_100_000, quantity: 5, orderCount: 2, myOrderIds: ['player-a', 'player-c'] },
+      { unitPrice: 3_000_000, quantity: 7, orderCount: 1, myOrderIds: ['player-b'] },
     ]);
-
-    // Higher player bid stays above, lower stays below, exact-price bid merges without duplicate unitPrice
-    const merged = mergeOfficialBuybackIntoLevels(
-      arcaneFish,
-      [
-        { unitPrice: 3_500_000, quantity: 2, orderCount: 1, myOrderIds: [] },
-        { unitPrice: 3_000_000, quantity: 3, orderCount: 1, myOrderIds: ['order-exact'] },
-        { unitPrice: 2_000_000, quantity: 5, orderCount: 2, myOrderIds: ['order-low'] },
-      ],
-      { includeMyOrderIds: true },
-    );
-    expect(merged).toEqual([
-      { unitPrice: 3_500_000, quantity: 2, orderCount: 1, myOrderIds: [] },
-      {
-        unitPrice: 3_000_000,
-        quantity: OFFICIAL_BUYBACK_DISPLAY_QUANTITY + 3,
-        orderCount: 2,
-        myOrderIds: ['order-exact'],
-        isOfficialBuyback: true,
-      },
-      { unitPrice: 2_000_000, quantity: 5, orderCount: 2, myOrderIds: ['order-low'] },
-    ]);
-
-    // Respects limit
-    expect(mergeOfficialBuybackIntoLevels(arcaneFish, [
-      { unitPrice: 3_500_000, quantity: 2, orderCount: 1 },
-      { unitPrice: 2_000_000, quantity: 5, orderCount: 1 },
-    ], { limit: 2 }).map((l) => l.unitPrice)).toEqual([3_500_000, 3_000_000]);
-
-    // Non-exotic/arcane fish remain untouched
-    expect(mergeOfficialBuybackIntoLevels({ rarity: 'mythic', sellPrice: 50_000 }, [
-      { unitPrice: 60_000, quantity: 4, orderCount: 1 },
-    ])).toEqual([
-      { unitPrice: 60_000, quantity: 4, orderCount: 1 },
-    ]);
+    expect(mergeOfficialBuybackIntoLevels(fish, [
+      { unitPrice: 3_000_000, quantity: 2, orderCount: 1 },
+      { unitPrice: 4_000_000, quantity: 5, orderCount: 1 },
+    ], { limit: 1 })).toEqual([{ unitPrice: 4_000_000, quantity: 5, orderCount: 1 }]);
   });
 
   it('resolves P2P execution price by resting-order time priority', () => {

@@ -1,4 +1,4 @@
-import { eq } from 'drizzle-orm';
+import { and, eq } from 'drizzle-orm';
 import { db } from '../db/client.js';
 import * as schema from '../db/schema.js';
 import { categoryProbabilities, fishRarityProbabilities } from '../config/fishingProbability.js';
@@ -70,7 +70,9 @@ export async function savePlayerPityState(playerId: string, state: PlayerPitySta
 export async function loadPityReductionPercent(playerId: string, conn: any = db): Promise<number> {
   const [row, gearRows] = await Promise.all([
     conn.select().from(schema.globalSettings).where(eq(schema.globalSettings.key, `reincarnation:${playerId}`)),
-    conn.select().from(schema.gearItems).where(eq(schema.gearItems.ownerId, playerId)),
+    conn.select().from(schema.gearItems).where(and(
+      eq(schema.gearItems.ownerId, playerId), eq(schema.gearItems.isEquipped, true),
+    )),
   ]);
   const ranks = (row[0]?.value as any)?.ranks ?? { origin: 1 };
   const magicStone = extractMagicStoneBonuses(gearRows);

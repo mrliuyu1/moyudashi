@@ -4,6 +4,7 @@ export const SYSTEM_ACCOUNT_EMAIL_DOMAIN = '@system.reelax.local';
 export const OFFICIAL_BUYBACK_EMAIL = `official-buyback${SYSTEM_ACCOUNT_EMAIL_DOMAIN}`;
 export const OFFICIAL_BUYBACK_NICKNAME = '官方收购';
 export const OFFICIAL_BUYBACK_PUBLIC_ID = 1;
+export const OFFICIAL_BUYBACK_ENABLED = false;
 export const OFFICIAL_BUYBACK_RARITIES = new Set(['exotic', 'arcane']);
 export const OFFICIAL_BUYBACK_PRICE_MULTIPLIER = 3;
 export const OFFICIAL_BUYBACK_DISPLAY_QUANTITY = MARKET_CONFIG.maxFishOrderQuantity;
@@ -17,12 +18,11 @@ export interface FishOrderBookLevel {
 }
 
 export function isOfficialBuybackRarity(rarity: string): boolean {
-  return OFFICIAL_BUYBACK_RARITIES.has(rarity);
+  return OFFICIAL_BUYBACK_ENABLED && OFFICIAL_BUYBACK_RARITIES.has(rarity);
 }
 
 /**
- * Returns the 3x standard price official buyback bid for exotic and arcane fish,
- * or null if the fish is ineligible or has a non-positive standard price.
+ * Official buyback is disabled; keeping null quotes preserves existing client compatibility.
  */
 export function getOfficialFishBuybackPrice(
   fish: { rarity: string; sellPrice: number } | null | undefined,

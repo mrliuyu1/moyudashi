@@ -50,7 +50,9 @@ export async function loadPlayerContext(playerId: string, conn: any = db): Promi
   if (!player) throw new Error('player not found');
 
   const playerRods = await conn.select().from(schema.playerRods).where(eq(schema.playerRods.playerId, playerId));
-  const gear = await conn.select().from(schema.gearItems).where(eq(schema.gearItems.ownerId, playerId));
+  const gear = await conn.select().from(schema.gearItems).where(and(
+    eq(schema.gearItems.ownerId, playerId), eq(schema.gearItems.isEquipped, true),
+  ));
   const playerBiomes = await conn.select().from(schema.playerBiomes).where(eq(schema.playerBiomes.playerId, playerId));
   const membershipRows = await conn.select().from(schema.guildMembers).where(eq(schema.guildMembers.playerId, playerId));
   const nowForBuffs = new Date();

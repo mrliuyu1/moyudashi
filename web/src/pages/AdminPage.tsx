@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react';
 import { api, apiGet, apiPost } from '../lib/api';
 import { fmt } from '../lib/ui';
+import AdminExperienceEventsTab from './AdminExperienceEvents';
 import { AdminContentTab, AdminAnnouncementsTab, AdminSettingsTab, AdminMarketTab, AdminSocialTab, AdminAuditTab, AdminBotsTab } from './AdminExtended';
 
 const WEATHER_LABELS: Record<string, string> = {
@@ -33,11 +34,13 @@ const CHEST_OPTIONS = [
 
 const ITEM_OPTIONS = [
   { id: '', label: '不发放材料' },
+  { id: 'arcane_guide', label: '奥秘指引（下一杆必出奥秘）' },
   { id: 'furnace_carbon', label: '炉岩碳' },
   { id: 'legendary_gear_crystal', label: '传说结晶' },
   { id: 'mythic_gear_crystal', label: '神话结晶' },
   { id: 'exotic_gear_crystal', label: '奇异结晶' },
   { id: 'relic_fragment_gift_box', label: '遗物碎片礼盒' },
+  { id: 'weekly_points', label: '周赛积分' },
 ];
 
 export default function AdminPage() {
@@ -45,7 +48,7 @@ export default function AdminPage() {
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
-  const [tab, setTab] = useState<'overview' | 'players' | 'bots' | 'cdk' | 'events' | 'content' | 'announcements' | 'settings' | 'market' | 'social' | 'logs' | 'audit'>('overview');
+  const [tab, setTab] = useState<'overview' | 'players' | 'bots' | 'cdk' | 'events' | 'experience-events' | 'content' | 'announcements' | 'settings' | 'market' | 'social' | 'logs' | 'audit'>('overview');
   const [overview, setOverview] = useState<any>(null);
   const [players, setPlayers] = useState<any[]>([]);
   const [playerQuery, setPlayerQuery] = useState('');
@@ -116,12 +119,13 @@ export default function AdminPage() {
       </header>
       {notice && <div className="operation-error" style={{ color: 'var(--reed)' }}>{notice}</div>}
 
-      <div className="segmented-control admin-tabs">
+      <div className="segmented-control admin-tabs" style={{ display: 'flex', flexWrap: 'wrap', maxWidth: '100%' }}>
         <button type="button" aria-pressed={tab === 'overview'} onClick={() => setTab('overview')}>总览</button>
         <button type="button" aria-pressed={tab === 'players'} onClick={() => setTab('players')}>玩家</button>
         <button type="button" aria-pressed={tab === 'bots'} onClick={() => setTab('bots')}>人机管理</button>
         <button type="button" aria-pressed={tab === 'cdk'} onClick={() => setTab('cdk')}>CDK 礼包码</button>
         <button type="button" aria-pressed={tab === 'events'} onClick={() => setTab('events')}>事件控制</button>
+        <button type="button" aria-pressed={tab === 'experience-events'} onClick={() => setTab('experience-events')}>活动经验</button>
         <button type="button" aria-pressed={tab === 'content'} onClick={() => setTab('content')}>内容管理</button>
         <button type="button" aria-pressed={tab === 'announcements'} onClick={() => setTab('announcements')}>公告</button>
         <button type="button" aria-pressed={tab === 'settings'} onClick={() => setTab('settings')}>参数</button>
@@ -189,6 +193,7 @@ export default function AdminPage() {
       {tab === 'bots' && <AdminBotsTab toast={toast} />}
       {tab === 'cdk' && <AdminCdkTab cdks={cdks} toast={toast} onChanged={refresh} />}
       {tab === 'events' && <AdminEventsTab toast={toast} onChanged={refresh} />}
+      {tab === 'experience-events' && <AdminExperienceEventsTab />}
       {tab === 'content' && <AdminContentTab toast={toast} />}
 
       {tab === 'announcements' && <AdminAnnouncementsTab toast={toast} />}

@@ -13,6 +13,20 @@ export interface PlayerPityState {
   initialized?: boolean;
 }
 
+/**
+ * 保底计算使用的运气基线。
+ * 只有基线以内的运气参与「硬保底阈值」的概率反算，超出的部分需要
+ * 「奇异越界 / 奥秘越界」天赋（strange_luck_cap / mystery_luck_cap）才能计入，
+ * 所以这两个天赋的数值必须不低于该基线，否则对应等级不会产生任何效果。
+ */
+export const PITY_LUCK_BASELINE = 20_000;
+
+/**
+ * 硬保底 = 期望杆数 × 该倍数（期望杆数 = 1 / 单杆概率）。
+ * 1 = 1 倍期望，2 = 2 倍期望（原版）。当前取 1：约 63% 自然命中、37% 由保底兜出。
+ */
+export const PITY_EXPECTATION_MULTIPLIER = 1;
+
 export function pitySettingKey(playerId: string): string {
   return `player-pity:${playerId}`;
 }
@@ -97,8 +111,8 @@ export function computeRareFishHardPity(args: {
   });
   const fishCategoryProb = categories.find((item) => item.rarity === 'fish')?.probability ?? 0.98;
 
-  const exoticCap = Math.max(50_000, Number(args.exoticLuckCap ?? 50_000));
-  const arcaneCap = Math.max(50_000, Number(args.arcaneLuckCap ?? 50_000));
+  const exoticCap = Math.max(PITY_LUCK_BASELINE, Number(args.exoticLuckCap ?? PITY_LUCK_BASELINE));
+  const arcaneCap = Math.max(PITY_LUCK_BASELINE, Number(args.arcaneLuckCap ?? PITY_LUCK_BASELINE));
   const exoticRarities = fishRarityProbabilities({
     minRarityIndex: args.bait?.minRarityIndex ?? 0,
     maxRarityIndex: args.bait?.maxRarityIndex ?? 8,
@@ -119,8 +133,8 @@ export function computeRareFishHardPity(args: {
   const arcaneProb = fishCategoryProb * (arcaneRarities.find((item) => item.rarity === 'arcane')?.probability ?? 0);
 
   const reductionMult = Math.max(0.5, 1 - Math.max(0, Math.min(50, Number(args.pityReductionPercent ?? 0))) / 100);
-  const exoticHardPityCasts = exoticProb > 0 ? Math.max(1, Math.ceil((2 / exoticProb) * reductionMult)) : null;
-  const arcaneHardPityCasts = arcaneProb > 0 ? Math.max(1, Math.ceil((2 / arcaneProb) * reductionMult)) : null;
+  const exoticHardPityCasts = exoticProb > 0 ? Math.max(1, Math.ceil((PITY_EXPECTATION_MULTIPLIER / exoticProb) * reductionMult)) : null;
+  const arcaneHardPityCasts = arcaneProb > 0 ? Math.max(1, Math.ceil((PITY_EXPECTATION_MULTIPLIER / arcaneProb) * reductionMult)) : null;
 
   return {
     effectiveLuck,

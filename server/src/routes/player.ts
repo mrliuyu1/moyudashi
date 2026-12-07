@@ -10,6 +10,9 @@ import { buildSession } from './auth.js';
 import { computePlayerRankings } from './leaderboards.js';
 import { withPlayerLock } from '../services/playerLock.js';
 import { isPlayerAllowedForMarket } from '../services/qqWhitelist.js';
+import { PERSONAL_MEDALS, WEEKLY_MEDALS, MEDAL_STAT_BONUS_CAP } from '../config/tournamentRewards.js';
+import { ownedLighthouseTitleIds } from '../services/lighthouseTitles.js';
+import { ownedWorldBossTitleIds } from '../services/worldBossTitles.js';
 
 export async function registerPlayerRoutes(app: FastifyInstance) {
   app.get('/api/players/:publicId', async (req, reply) => {
@@ -90,7 +93,7 @@ export async function registerPlayerRoutes(app: FastifyInstance) {
         level: player.level,
         reincarnationRound: ctx.reincarnation?.round ?? 0,
         avatar: avatar[0] ? { id: avatar[0].id, name: avatar[0].name, imagePath: avatar[0].imagePath, isActive: true } : { id: 'moonfall-scout', name: '溪谷巡游者', imagePath: '/fish/b_001_common_01.webp', isActive: true },
-        equippedTitle: title[0] ? { id: title[0].id, name: title[0].name, imagePath: title[0].imagePath, description: title[0].description } : null,
+        equippedTitle: title[0] ? { id: title[0].id, name: title[0].name, imagePath: title[0].imagePath, description: title[0].description, textColor: title[0].textColor, backgroundColor: title[0].backgroundColor, borderColor: title[0].borderColor, borderEffect: title[0].borderEffect } : null,
         nameStyle: { mode: player.nameStyleMode, colors: player.nameStyleColors ?? [], angle: player.nameStyleAngle ?? undefined },
         equippedFishShowcaseId: player.equippedFishShowcaseId,
         fishShowcase,
@@ -108,21 +111,40 @@ export async function registerPlayerRoutes(app: FastifyInstance) {
       currentBiome: currentBiome ? { id: currentBiome.id, name: currentBiome.name } : null,
       guild: guildTag ? { publicId: 0, name: guildName, tag: guildTag, nameStyle: { mode: 'default', colors: [] } } : null,
       medals: {
-        personalTournament: { medals: [
-          { type: 'diamond', count: 0, bonusPerMedal: 5 }, { type: 'platinum', count: 0, bonusPerMedal: 4 },
-          { type: 'gold', count: 0, bonusPerMedal: 3 }, { type: 'silver', count: 0, bonusPerMedal: 2 },
-          { type: 'bronze', count: 0, bonusPerMedal: 2 }, { type: 'participation', count: 0, bonusPerMedal: 2 },
-        ], totalStatBonus: 0 },
-        weeklyTournament: { medals: [
-          { type: 'champion', count: 0, bonusPerMedal: 20 }, { type: 'runner_up', count: 0, bonusPerMedal: 18 },
-          { type: 'third', count: 0, bonusPerMedal: 16 }, { type: 'fourth', count: 0, bonusPerMedal: 14 },
-          { type: 'fifth', count: 0, bonusPerMedal: 12 }, { type: 'participation', count: 0, bonusPerMedal: 10 },
-        ], rawStatBonus: 0, effectiveStatBonus: 0, statBonusCap: 1000 },
-        arcaneSacrifice: { trophies: [
-          { type: 'arcane_chaser', name: '奥术追逐者', count: 0, bonusPerTrophy: 5 },
-          { type: 'arcane_chased', name: '被奥术追逐者', count: 0, bonusPerTrophy: 5 },
-          { type: 'arcane_researcher', name: '奥术研究员', count: 0, bonusPerTrophy: 2 },
-        ], totalStatBonus: 0 },
+        personalTournament: (() => {
+          const medals = PERSONAL_MEDALS.map((def) => ({
+            type: def.id,
+            count: ctx.personalMedalIds.filter((id) => id === def.id).length,
+            bonusPerMedal: def.allStatBonus,
+          }));
+          return { medals, totalStatBonus: medals.reduce((sum, m) => sum + m.count * m.bonusPerMedal, 0) };
+        })(),
+        weeklyTournament: (() => {
+          const medals = WEEKLY_MEDALS.map((def) => ({
+            type: def.id,
+            count: ctx.weeklyMedalIds.filter((id) => id === def.id).length,
+            bonusPerMedal: def.allStatBonus,
+          }));
+          const rawStatBonus = medals.reduce((sum, m) => sum + m.count * m.bonusPerMedal, 0);
+          const effectiveStatBonus = Math.min(MEDAL_STAT_BONUS_CAP, rawStatBonus);
+          // totalStatBonus 与个人赛 / 献祭两套结构保持同名字段，避免前端取值缺失白屏
+          return { medals, rawStatBonus, totalStatBonus: effectiveStatBonus, effectiveStatBonus, statBonusCap: MEDAL_STAT_BONUS_CAP };
+        })(),
+        arcaneSacrifice: (() => {
+          const defs = [
+            { type: 'arcane_chaser', name: '奥术追逐者', bonusPerTrophy: 5 },
+            { type: 'arcane_chased', name: '被奥术追逐者', bonusPerTrophy: 5 },
+            { type: 'arcane_researcher', name: '奥术研究员', bonusPerTrophy: 2 },
+          ];
+          const trophies = defs.map((def) => ({
+            ...def,
+            count: ctx.trophyIds.filter((id) => id === def.type).length,
+          }));
+          return {
+            trophies: trophies.map(({ type, name, count, bonusPerTrophy }) => ({ type, name, count, bonusPerTrophy })),
+            totalStatBonus: trophies.reduce((sum, t) => sum + t.count * t.bonusPerTrophy, 0),
+          };
+        })(),
       },
       achievements: showcasedAchievements,
       fish: fishShowcase.map((item: any) => {
@@ -438,22 +460,22 @@ export async function registerPlayerRoutes(app: FastifyInstance) {
   });
 }
 
-async function playerTitles(playerId: string) {
-  const [achievements, titles, playerAch, player, lighthouseSetting] = await Promise.all([
+export async function playerTitles(playerId: string) {
+  const [achievements, titles, playerAch, player, lighthouseTitles, worldBossTitles] = await Promise.all([
     db.select().from(schema.achievementDefinitions),
     db.select().from(schema.titles).orderBy(asc(schema.titles.orderIndex)),
     db.select().from(schema.playerAchievements).where(eq(schema.playerAchievements.playerId, playerId)),
     db.select().from(schema.players).where(eq(schema.players.id, playerId)),
-    db.select().from(schema.globalSettings).where(eq(schema.globalSettings.key, `player-lighthouse-titles:${playerId}`)),
+    ownedLighthouseTitleIds(playerId),
+    ownedWorldBossTitleIds(playerId),
   ]);
   const achMap = new Map(playerAch.map((a) => [a.achievementId, a]));
   const unlocked = new Set<string>();
   for (const achievement of achievements) {
     if (achievement.titleId && achMap.get(achievement.id)?.status === 'claimed') unlocked.add(achievement.titleId);
   }
-  if (Array.isArray(lighthouseSetting[0]?.value)) {
-    for (const id of lighthouseSetting[0].value) if (typeof id === 'string') unlocked.add(id);
-  }
+  for (const id of lighthouseTitles) unlocked.add(id);
+  for (const id of worldBossTitles) unlocked.add(id);
   return {
     titles: titles.map((title) => ({
       id: title.id,
@@ -489,7 +511,7 @@ async function playerProfileSettings(playerId: string) {
   const ownedAvatarIds = new Set(playerAvatars.map((item) => item.avatarId));
   const avatars = allAvatars
     .filter((avatar) => avatar.source === 'base' || ownedAvatarIds.has(avatar.id))
-    .map((avatar) => ({ id: avatar.id, name: avatar.name, imagePath: avatar.imagePath, source: avatar.source }));
+    .map((avatar) => ({ id: avatar.id, name: avatar.name, imagePath: avatar.imagePath, source: avatar.source === 'weekly' ? 'shop' : avatar.source }));
   const titleObjMap = new Map(allTitles.map((title) => [title.id, title]));
   const progressMap = new Map(progress.filter((row) => row.status === 'claimed').map((row) => [row.achievementId, row]));
   const achievements = definitions

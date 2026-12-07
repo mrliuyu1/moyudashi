@@ -1,6 +1,6 @@
 import { db } from '../db/client.js';
 import * as schema from '../db/schema.js';
-import { eq } from 'drizzle-orm';
+import { and, desc, gt, inArray, isNull, lte, or } from 'drizzle-orm';
 
 export const WEATHER_CYCLE_MS = 2 * 60 * 60 * 1000;
 
@@ -24,19 +24,6 @@ async function loadWeather(): Promise<Map<string, WeatherDef>> {
     weatherCacheAt = Date.now();
   }
   return weatherCache;
-}
-
-async function loadOverride(biomeId: string | null): Promise<string | null> {
-  const key = biomeId ? `weatherOverride:${biomeId}` : 'weatherOverride:all';
-  const row = (await db.select().from(schema.globalSettings).where(eq(schema.globalSettings.key, key)))[0];
-  if (!row) return null;
-  const value = row.value as { weatherId: string; setAt?: string };
-  if (value.setAt && Date.now() - new Date(value.setAt).getTime() > 24 * 3600 * 1000) {
-    // override expires after 24h
-    await db.delete(schema.globalSettings).where(eq(schema.globalSettings.key, key));
-    return null;
-  }
-  return value.weatherId ?? null;
 }
 
 const UINT32_RANGE = 2 ** 32;
@@ -65,18 +52,7 @@ function firstPrngRoll(seedStr: string): number {
   return mix32(seed ^ Math.imul(1, 2654435761)) / UINT32_RANGE;
 }
 
-export async function getWeatherForBiome(biomeId: string): Promise<{ weather: WeatherDef; startedAt: Date; endsAt: Date }> {
-  const defs = await loadWeather();
-  const cycle = cycleStartTime();
-  const cycleIndex = Math.floor(cycle.getTime() / WEATHER_CYCLE_MS);
-  const endsAt = nextCycleStart();
-
-  // admin override (all or per-biome) takes precedence
-  const override = (await loadOverride(biomeId)) ?? (await loadOverride(null));
-  if (override && defs.has(override)) {
-    return { weather: defs.get(override)!, startedAt: cycle, endsAt };
-  }
-
+function naturalWeather(defs: Map<string, WeatherDef>, biomeId: string, cycleIndex: number): WeatherDef {
   // Must match frontend Wg() / C9 / iM deterministic weather roll
   const candidates: WeatherDef[] = [];
   for (const w of defs.values()) {
@@ -85,8 +61,7 @@ export async function getWeatherForBiome(biomeId: string): Promise<{ weather: We
     candidates.push(w);
   }
   if (candidates.length === 0) {
-    const clear = defs.get('clear')!;
-    return { weather: clear, startedAt: cycle, endsAt };
+    return defs.get('clear')!;
   }
   const totalWeight = candidates.reduce((s, w) => s + Math.max(0, w.refreshWeight), 0);
   let roll = firstPrngRoll(`weather:${biomeId}:${String(cycleIndex)}`) * totalWeight;
@@ -98,5 +73,56 @@ export async function getWeatherForBiome(biomeId: string): Promise<{ weather: We
       break;
     }
   }
-  return { weather: chosen, startedAt: cycle, endsAt };
+  return chosen;
+}
+
+type BiomeWeather = { weather: WeatherDef; startedAt: Date; endsAt: Date };
+
+export async function getWeatherForBiomes(biomeIds: string[]): Promise<Map<string, BiomeWeather>> {
+  const now = new Date();
+  const nowMs = now.getTime();
+  const cycleIndex = Math.floor(nowMs / WEATHER_CYCLE_MS);
+  const cycle = new Date(cycleIndex * WEATHER_CYCLE_MS);
+  const naturalEnd = new Date((cycleIndex + 1) * WEATHER_CYCLE_MS);
+  const [defs, overrideRows, surgeRows] = await Promise.all([
+    loadWeather(),
+    db.select().from(schema.globalSettings).where(inArray(schema.globalSettings.key, [
+      'weatherOverride:all', ...biomeIds.map(id => `weatherOverride:${id}`),
+    ])),
+    db.select().from(schema.arcaneSacrificeRounds).where(and(
+      gt(schema.arcaneSacrificeRounds.effectEndsAt, now),
+      lte(schema.arcaneSacrificeRounds.opensAt, now),
+      or(isNull(schema.arcaneSacrificeRounds.completedAt), lte(schema.arcaneSacrificeRounds.completedAt, now)),
+    )).orderBy(desc(schema.arcaneSacrificeRounds.effectEndsAt)).limit(1),
+  ]);
+  const overrides = new Map<string, BiomeWeather>();
+  for (const row of overrideRows) {
+    const value = row.value as { weatherId?: unknown; setAt?: unknown } | null;
+    if (typeof value?.weatherId !== 'string' || !defs.has(value.weatherId)) continue;
+    const expiresAt = typeof value.setAt === 'string' ? Date.parse(value.setAt) + 24 * 3600_000 : null;
+    if (expiresAt !== null && (!Number.isFinite(expiresAt) || expiresAt <= nowMs)) continue;
+    overrides.set(row.key, {
+      weather: defs.get(value.weatherId)!,
+      startedAt: typeof value.setAt === 'string' ? new Date(value.setAt) : cycle,
+      endsAt: expiresAt === null ? naturalEnd : new Date(expiresAt),
+    });
+  }
+  const surge = surgeRows[0];
+  const result = new Map<string, BiomeWeather>();
+  for (const biomeId of biomeIds) {
+    // Explicit administrator settings retain their existing priority.
+    const override = overrides.get(`weatherOverride:${biomeId}`) ?? overrides.get('weatherOverride:all');
+    if (override) result.set(biomeId, override);
+    else if (surge?.effectEndsAt && defs.has('arcane_surge')) result.set(biomeId, {
+      weather: defs.get('arcane_surge')!,
+      startedAt: surge.completedAt ?? surge.opensAt,
+      endsAt: surge.effectEndsAt,
+    });
+    else result.set(biomeId, { weather: naturalWeather(defs, biomeId, cycleIndex), startedAt: cycle, endsAt: naturalEnd });
+  }
+  return result;
+}
+
+export async function getWeatherForBiome(biomeId: string): Promise<BiomeWeather> {
+  return (await getWeatherForBiomes([biomeId])).get(biomeId)!;
 }

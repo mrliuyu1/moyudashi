@@ -15,3 +15,7 @@ apps/
 explore/
 arcane-reelax-source/
 scripts/capture-online-*.mjs
+
+# Local deploy bundles and DB dumps (too large for git)
+.deploy/
+output/

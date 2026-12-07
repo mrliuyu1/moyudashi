@@ -17,5 +17,35 @@ services:
       timeout: 5s
       retries: 10
 
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: reelax-app
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      # 容器内通过服务名访问数据库，覆盖 .env 里的宿主机地址
+      DATABASE_URL: postgres://reelax:reelax_dev@postgres:5432/reelax
+      HOST: 0.0.0.0
+      PORT: 3000
+    ports:
+      - "3000:3000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  tunnel:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: reelax-app:latest
+    container_name: reelax-tunnel
+    restart: unless-stopped
+    command: ["/usr/local/bin/cloudflared", "tunnel", "--no-autoupdate", "--url", "http://app:3000"]
+    depends_on:
+      - app
+
 volumes:
   pgdata:

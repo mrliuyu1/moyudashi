@@ -1,5 +1,6 @@
 import { pgTable, uuid, varchar, integer, bigint, boolean, timestamp, text, jsonb, real, primaryKey, uniqueIndex, index } from 'drizzle-orm/pg-core';
 import { sql } from 'drizzle-orm';
+import type { FishTitanValue } from '../config/fishTitanValue.js';
 
 export const accounts = pgTable('accounts', {
   id: uuid('id').primaryKey().defaultRandom(),
@@ -233,6 +234,7 @@ export const playerInventoryFish = pgTable('player_inventory_fish', {
   firstCaughtAt: timestamp('first_caught_at'),
   lastCaughtAt: timestamp('last_caught_at'),
   isLocked: boolean('is_locked').notNull().default(false),
+  titanValues: jsonb('titan_values').$type<FishTitanValue[]>().notNull().default([]),
 }, (t) => [primaryKey({ columns: [t.playerId, t.fishId] })]);
 
 export const masteryTargets = pgTable('mastery_targets', {
@@ -242,8 +244,8 @@ export const masteryTargets = pgTable('mastery_targets', {
   fishId: varchar('fish_id', { length: 64 }).notNull().references(() => fish.id),
   levelIndex: integer('level_index').notNull().default(0),
   requiredQuantity: bigint('required_quantity', { mode: 'number' }).notNull(),
-  xpBonusBasisPointsPerLevel: integer('xp_bonus_basis_points').notNull().default(250),
-  directGoldBonusBasisPointsPerLevel: integer('direct_gold_bonus_basis_points').notNull().default(250),
+  xpBonusBasisPointsPerLevel: integer('xp_bonus_basis_points').notNull().default(100),
+  directGoldBonusBasisPointsPerLevel: integer('direct_gold_bonus_basis_points').notNull().default(100),
   maxLevel: integer('max_level').notNull().default(5),
 });
 
@@ -253,6 +255,25 @@ export const playerMasteryProgress = pgTable('player_mastery_progress', {
   completedLevel: integer('completed_level').notNull().default(0),
   contributedQuantity: bigint('contributed_quantity', { mode: 'number' }).notNull().default(0),
 }, (t) => [primaryKey({ columns: [t.playerId, t.targetId] })]);
+
+export const playerMasteryFish = pgTable('player_mastery_fish', {
+  playerId: uuid('player_id').notNull().references(() => players.id, { onDelete: 'cascade' }),
+  targetId: varchar('target_id', { length: 64 }).notNull().references(() => masteryTargets.id, { onDelete: 'cascade' }),
+  fishId: varchar('fish_id', { length: 64 }).notNull().references(() => fish.id),
+  assignedAt: timestamp('assigned_at').notNull().defaultNow(),
+}, (t) => [primaryKey({ columns: [t.playerId, t.targetId] })]);
+
+export const masteryGoldPurchases = pgTable('mastery_gold_purchases', {
+  playerId: uuid('player_id').notNull().references(() => players.id, { onDelete: 'cascade' }),
+  requestId: uuid('request_id').notNull(),
+  targetId: varchar('target_id', { length: 64 }).notNull().references(() => masteryTargets.id),
+  fishId: varchar('fish_id', { length: 64 }).notNull().references(() => fish.id),
+  quantity: bigint('quantity', { mode: 'number' }).notNull(),
+  unitPrice: integer('unit_price').notNull(),
+  goldSpent: bigint('gold_spent', { mode: 'number' }).notNull(),
+  result: jsonb('result').$type<Record<string, any>>().notNull(),
+  createdAt: timestamp('created_at').notNull().defaultNow(),
+}, (t) => [primaryKey({ columns: [t.playerId, t.requestId] })]);
 
 export const talents = pgTable('talents', {
   id: varchar('id', { length: 64 }).primaryKey(),
@@ -345,7 +366,7 @@ export const titles = pgTable('titles', {
   textColor: varchar('text_color', { length: 16 }),
   backgroundColor: varchar('background_color', { length: 16 }),
   borderColor: varchar('border_color', { length: 16 }),
-  borderEffect: varchar('border_effect', { length: 16 }),
+  borderEffect: varchar('border_effect', { length: 32 }),
   isInternal: boolean('is_internal').notNull().default(false),
   orderIndex: integer('order_index').notNull().default(0),
 });
@@ -444,6 +465,7 @@ export const marketOrders = pgTable('market_orders', {
   gearId: uuid('gear_id'),
   itemType: varchar('item_type', { length: 32 }),
   escrowGold: bigint('escrow_gold', { mode: 'number' }).notNull().default(0),
+  titanValues: jsonb('titan_values').$type<FishTitanValue[]>().notNull().default([]),
   createdAt: timestamp('created_at').notNull().defaultNow(),
   updatedAt: timestamp('updated_at').notNull().defaultNow(),
   expiresAt: timestamp('expires_at').notNull(),
@@ -487,6 +509,25 @@ export const barterTrades = pgTable('barter_trades', {
   quantity: integer('quantity').notNull().default(1),
   createdAt: timestamp('created_at').notNull().defaultNow(),
 });
+
+export const barterOrderEntries = pgTable('barter_order_entries', {
+  orderId: uuid('order_id').notNull().references(() => barterOffers.id),
+  side: varchar('side', { length: 8 }).notNull(),
+  fishId: varchar('fish_id', { length: 64 }).notNull().references(() => fish.id),
+  position: integer('position').notNull().default(0),
+  initialQuantity: integer('initial_quantity').notNull(),
+  remainingQuantity: integer('remaining_quantity').notNull(),
+  titanValues: jsonb('titan_values').$type<FishTitanValue[]>().notNull().default([]),
+}, (t) => [primaryKey({ columns: [t.orderId, t.side, t.fishId] }), index('barter_entries_fish_idx').on(t.side, t.fishId, t.orderId)]);
+
+export const barterOperations = pgTable('barter_operations', {
+  playerId: uuid('player_id').notNull().references(() => players.id),
+  key: varchar('key', { length: 128 }).notNull(),
+  requestHash: varchar('request_hash', { length: 64 }).notNull(),
+  orderId: uuid('order_id').notNull().references(() => barterOffers.id),
+  tradeId: uuid('trade_id').references(() => barterTrades.id),
+  createdAt: timestamp('created_at').notNull().defaultNow(),
+}, (t) => [primaryKey({ columns: [t.playerId, t.key] })]);
 
 export const conveniencePurchases = pgTable('convenience_purchases', {
   id: uuid('id').primaryKey().defaultRandom(),
@@ -560,6 +601,12 @@ export const guildMembers = pgTable('guild_members', {
   totalDonatedGold: bigint('total_donated_gold', { mode: 'number' }).notNull().default(0),
   totalTaxContributed: bigint('total_tax_contributed', { mode: 'number' }).notNull().default(0),
 }, (t) => [primaryKey({ columns: [t.guildId, t.playerId] })]);
+
+export const guildDailyTaxes = pgTable('guild_daily_taxes', {
+  guildId: uuid('guild_id').notNull().references(() => guilds.id, { onDelete: 'cascade' }),
+  date: varchar('date', { length: 10 }).notNull(),
+  amount: bigint('amount', { mode: 'number' }).notNull().default(0),
+}, (t) => [primaryKey({ columns: [t.guildId, t.date] })]);
 
 export const guildApplications = pgTable('guild_applications', {
   id: uuid('id').primaryKey().defaultRandom(),
@@ -674,6 +721,8 @@ export const tournaments = pgTable('tournaments', {
   minimumGuilds: integer('minimum_guilds').notNull().default(1),
   registeredGuildCount: integer('registered_guild_count').notNull().default(0),
   targets: jsonb('targets').$type<Array<{ fishId: string; rarity: string; pointsPerFish: number }>>().notNull(),
+  rookieBiomeId: varchar('rookie_biome_id', { length: 16 }),
+  rookieTargets: jsonb('rookie_targets').$type<Array<{ fishId: string; rarity: string; pointsPerFish: number }>>(),
 });
 
 export const tournamentRegistrations = pgTable('tournament_registrations', {
@@ -717,7 +766,7 @@ export const weeklyTournamentGroups = pgTable('weekly_tournament_groups', {
   groupPublicId: integer('group_public_id').notNull(),
   playerId: uuid('player_id').notNull().references(() => players.id),
   createdAt: timestamp('created_at').notNull().defaultNow(),
-});
+}, (t) => [index('weekly_groups_player_cycle_idx').on(t.playerId, t.cycleSequence)]);
 
 export const weeklyTournamentCatchEvents = pgTable('weekly_tournament_catch_events', {
   id: uuid('id').primaryKey().defaultRandom(),
@@ -727,7 +776,33 @@ export const weeklyTournamentCatchEvents = pgTable('weekly_tournament_catch_even
   fishId: varchar('fish_id', { length: 64 }).notNull(),
   points: integer('points').notNull(),
   caughtAt: timestamp('caught_at').notNull().defaultNow(),
+}, (t) => [
+  index('weekly_catches_player_cycle_idx').on(t.playerId, t.cycleSequence, t.groupPublicId),
+  index('weekly_catches_group_idx').on(t.cycleSequence, t.groupPublicId),
+]);
+
+export const personalTournamentMedals = pgTable('personal_tournament_medals', {
+  id: varchar('id', { length: 64 }).primaryKey(),
+  name: varchar('name', { length: 64 }).notNull(),
+  allStatBonus: integer('all_stat_bonus').notNull().default(0),
+  orderIndex: integer('order_index').notNull().default(0),
 });
+
+export const playerPersonalMedals = pgTable('player_personal_medals', {
+  playerId: uuid('player_id').notNull().references(() => players.id, { onDelete: 'cascade' }),
+  medalId: varchar('medal_id', { length: 64 }).notNull().references(() => personalTournamentMedals.id),
+  tournamentId: uuid('tournament_id').notNull(),
+  rank: integer('rank').notNull(),
+  earnedAt: timestamp('earned_at').notNull().defaultNow(),
+}, (t) => [primaryKey({ columns: [t.playerId, t.tournamentId] })]);
+
+export const guildTrophies = pgTable('guild_trophies', {
+  guildId: uuid('guild_id').notNull().references(() => guilds.id, { onDelete: 'cascade' }),
+  trophyType: varchar('trophy_type', { length: 16 }).notNull(),
+  tournamentId: uuid('tournament_id').notNull(),
+  rank: integer('rank').notNull(),
+  awardedAt: timestamp('awarded_at').notNull().defaultNow(),
+}, (t) => [primaryKey({ columns: [t.guildId, t.tournamentId] })]);
 
 export const weeklyTournamentMedals = pgTable('weekly_tournament_medals', {
   id: varchar('id', { length: 64 }).primaryKey(),
@@ -756,6 +831,8 @@ export const arcaneSacrificeRounds = pgTable('arcane_sacrifice_rounds', {
   status: varchar('status', { length: 16 }).notNull().default('open'),
   opensAt: timestamp('opens_at').notNull(),
   completedAt: timestamp('completed_at'),
+  rewardSettlesAt: timestamp('reward_settles_at'),
+  settledAt: timestamp('settled_at'),
   effectEndsAt: timestamp('effect_ends_at'),
 });
 

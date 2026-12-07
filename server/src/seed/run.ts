@@ -7,6 +7,9 @@ import { sql } from 'drizzle-orm';
 import argon2 from 'argon2';
 import { DEFAULT_SITE_BRANDING, DEFAULT_MAIL_CONFIG, DEFAULT_REGISTRATION_POLICY } from '../services/siteConfig.js';
 import { ONLINE_GEAR_TEMPLATES, gearSeedStatRange } from '../services/gearGeneration.js';
+import { PERSONAL_MEDALS, WEEKLY_MEDALS as WEEKLY_MEDAL_SEED } from '../config/tournamentRewards.js';
+import { ensureLighthouseTitles } from '../services/lighthouseTitles.js';
+import { ensureWorldBossTitles } from '../services/worldBossTitles.js';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 const content: any = JSON.parse(readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), 'content.json'), 'utf8'));
@@ -84,6 +87,7 @@ const SHOP_BUFFS = [
   { id: 'relic-strength-ii', name: '渊流臂力 II', description: '有效力量 +25%', shop: 'relic', currency: 'relic', productType: 'personal_buff', price: 150, buffCategory: 'strength', bonusBasisPoints: 2500, durationSeconds: 1800, isGlobal: false },
   { id: 'relic-luck-i', name: '星鳞灵感 I', description: '有效运气 +10%', shop: 'relic', currency: 'relic', productType: 'personal_buff', price: 75, buffCategory: 'luck', bonusBasisPoints: 1000, durationSeconds: 1800, isGlobal: false },
   { id: 'relic-luck-ii', name: '星鳞灵感 II', description: '有效运气 +25%', shop: 'relic', currency: 'relic', productType: 'personal_buff', price: 150, buffCategory: 'luck', bonusBasisPoints: 2500, durationSeconds: 1800, isGlobal: false },
+  { id: 'fragment-personal-xp', name: '碎光顿悟', description: '个人经验 +25%', shop: 'fragment', currency: 'fragment', productType: 'personal_buff', price: 20, buffCategory: 'experience', bonusBasisPoints: 2500, durationSeconds: 7200, isGlobal: false },
   { id: 'fragment-xp', name: '万流共鸣', description: '全服经验 +50%', shop: 'fragment', currency: 'fragment', productType: 'global_buff', price: 50, buffCategory: 'experience', bonusBasisPoints: 5000, durationSeconds: 7200, isGlobal: true },
   { id: 'fragment-gold', name: '淘金热潮', description: '全服每杆直接金币 +50%', shop: 'fragment', currency: 'fragment', productType: 'global_buff', price: 100, buffCategory: 'gold', bonusBasisPoints: 5000, durationSeconds: 7200, isGlobal: true },
 ];
@@ -107,16 +111,10 @@ const BOAT_DEFINITIONS = [
 const TROPHIES = [
   { id: 'arcane_chaser', name: '奥术追逐者', allStatBonus: 5 },
   { id: 'arcane_chased', name: '被奥术追逐者', allStatBonus: 5 },
+  { id: 'arcane_researcher', name: '奥术研究员', allStatBonus: 2 },
 ];
 
-const WEEKLY_MEDALS = [
-  { id: 'weekly_gold', name: '周赛金牌', allStatBonus: 6, orderIndex: 0 },
-  { id: 'weekly_silver', name: '周赛银牌', allStatBonus: 4, orderIndex: 1 },
-  { id: 'weekly_bronze', name: '周赛铜牌', allStatBonus: 3, orderIndex: 2 },
-  { id: 'weekly_iron', name: '周赛铁牌', allStatBonus: 2, orderIndex: 3 },
-  { id: 'weekly_stone', name: '周赛石牌', allStatBonus: 1, orderIndex: 4 },
-  { id: 'weekly_wood', name: '周赛木牌', allStatBonus: 0, orderIndex: 5 },
-];
+const WEEKLY_MEDALS = WEEKLY_MEDAL_SEED;
 
 const QUEST_TEMPLATES = [
   // daily - 5 tasks, 50 relics each, reroll 100000
@@ -173,7 +171,7 @@ async function clearAll() {
     'shop_buffs', 'convenience_purchases', 'convenience_entitlements', 'barter_trades', 'barter_offers',
     'market_trades', 'market_orders', 'daily_check_ins', 'daily_harvest', 'fishing_runs',
     'player_quests', 'quest_templates', 'player_achievements', 'achievement_definitions', 'titles',
-    'avatars', 'player_avatars', 'player_mastery_progress', 'mastery_targets', 'player_inventory_fish',
+    'avatars', 'player_avatars', 'player_mastery_fish', 'player_mastery_progress', 'mastery_targets', 'player_inventory_fish',
     'player_baits', 'player_rods', 'player_biomes', 'player_chests', 'chests', 'gear_items',
     'gear_templates', 'weather', 'baits', 'rods', 'fish', 'biomes', 'content_meta',
     'players', 'sessions', 'accounts', 'leaderboard_snapshots', 'player_talents', 'talents',
@@ -261,7 +259,8 @@ async function seed() {
   await db.insert(schema.talents).values(TALENTS.map((t, i) => ({ ...t, orderIndex: i })));
   await db.insert(schema.boatDefinitions).values(BOAT_DEFINITIONS.map((b, i) => ({ ...b, orderIndex: i })));
   await db.insert(schema.tournamentTrophies).values(TROPHIES);
-  await db.insert(schema.weeklyTournamentMedals).values(WEEKLY_MEDALS);
+  await db.insert(schema.weeklyTournamentMedals).values(WEEKLY_MEDALS.map((m) => ({ ...m })));
+  await db.insert(schema.personalTournamentMedals).values(PERSONAL_MEDALS.map((m) => ({ ...m })));
 
   const avatarRows = content.avatars.map((a: any, i: number) => ({ id: a.id, name: a.name, imagePath: a.imagePath, source: 'base', isActive: true, orderIndex: i }));
   shopAvatarData.forEach((a, i) => avatarRows.push({
@@ -272,6 +271,8 @@ async function seed() {
   await db.insert(schema.avatars).values(avatarRows);
 
   await db.insert(schema.titles).values(achData.titles.map((t: any, i: number) => ({ ...t, orderIndex: i })));
+  await ensureLighthouseTitles();
+  await ensureWorldBossTitles();
   await db.insert(schema.achievementDefinitions).values(achData.achievements.map((a: any, i: number) => ({
     ...a, seriesName: a.seriesId ? ({ 'sponsorship-milestones': '同行里程碑', 'total-casts': '万竿入海', 'total-fish': '鱼篓长歌', 'online-casts': '临水守候', 'offline-casts': '离岸余韵', 'biome-casts-b_001': '月落溪谷钓志', 'biome-casts-b_002': '雾语湿地钓志', 'biome-casts-b_003': '镜潮海岸钓志', 'biome-casts-b_004': '雷痕峡湾钓志', 'biome-casts-b_005': '星根洞窟钓志', 'biome-casts-b_006': '霞栖湖原钓志', 'biome-casts-b_007': '云汐悬湖钓志', 'biome-casts-b_008': '赤砂涌泉钓志', 'biome-casts-b_009': '极昼冰湾钓志', 'biome-casts-b_010': '沉钟古港钓志', 'biome-casts-b_011': '翡翠洪林钓志', 'biome-casts-b_012': '熔潮环礁钓志', 'biome-casts-b_013': '天穹鲸海钓志', 'biome-casts-b_014': '时镜回流钓志', 'biome-casts-b_015': '星渊圣海钓志', 'biome-casts-b_016': '永烬炉海钓志', 'biome-casts-b_017': '回环岁海钓志', 'weather-casts-clear': '晴朗观测', 'weather-casts-rain': '雨幕观测', 'weather-casts-gale': '强风观测', 'weather-casts-mist': '浓雾观测', 'weather-casts-heatwave': '热浪观测', 'weather-casts-tempest': '雷暴观测', 'weather-casts-wither_tide': '枯潮观测', 'weather-casts-gilded_current': '金风观测', 'weather-casts-arcane_surge': '奥秘涌流观测', 'bait-casts-basic': '基础饵运用', 'bait-casts-low': '低级饵运用', 'bait-casts-medium': '中级饵运用', 'bait-casts-high': '高级饵运用', 'bait-casts-supreme': '顶级饵运用', 'login-days': '水岸相逢', 'personal-tournaments': '个人赛历练', 'guild-tournaments': '公会赛同舟', 'fishing-relics': '遗物寻踪', 'chests-dropped': '潮中宝箱', 'gear-dropped': '水下钓具', 'chests-opened': '开箱见珍', 'biome-collection-b_001': '月落溪谷图鉴', 'biome-collection-b_002': '雾语湿地图鉴', 'biome-collection-b_003': '镜潮海岸图鉴', 'biome-collection-b_004': '雷痕峡湾图鉴', 'biome-collection-b_005': '星根洞窟图鉴', 'biome-collection-b_006': '霞栖湖原图鉴', 'biome-collection-b_007': '云汐悬湖图鉴', 'biome-collection-b_008': '赤砂涌泉图鉴', 'biome-collection-b_009': '极昼冰湾图鉴', 'biome-collection-b_010': '沉钟古港图鉴', 'biome-collection-b_011': '翡翠洪林图鉴', 'biome-collection-b_012': '熔潮环礁图鉴', 'biome-collection-b_013': '天穹鲸海图鉴', 'biome-collection-b_014': '时镜回流图鉴', 'biome-collection-b_015': '星渊圣海图鉴' } as Record<string, string>)[a.seriesId] ?? null : null,
     seriesStep: a.seriesStep ?? null, seriesTotalSteps: a.seriesTotalSteps ?? null, orderIndex: i,

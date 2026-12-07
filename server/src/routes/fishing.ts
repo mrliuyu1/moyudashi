@@ -1,7 +1,7 @@
 import { FastifyInstance } from 'fastify';
 import { db } from '../db/client.js';
 import * as schema from '../db/schema.js';
-import { eq, and, desc, gt, sql } from 'drizzle-orm';
+import { eq, and, desc, gt, lte, sql } from 'drizzle-orm';
 import { requireAuth } from '../services/auth.js';
 import { AppError } from '../util/errors.js';
 import { loadPlayerContext, levelMultiplier, FullPlayerContext } from '../services/playerState.js';
@@ -11,21 +11,34 @@ import { chinaDate } from './auth.js';
 import { randomUUID } from 'node:crypto';
 import { syncAchievementProgress } from '../services/achievements.js';
 import { notificationsVisibleCond, playersVisibleCond } from '../services/botVisibility.js';
+import { consumeArcaneGuideCharge, loadArcaneGuideCharges } from '../services/arcaneGuide.js';
+import { loadCustomStatistics, recordCustomStatisticsHarvest, startCustomStatistics, stopCustomStatistics } from '../services/customStatistics.js';
 import { z } from 'zod';
 import { qualityStarsFor, rollGearStats } from '../services/gearGeneration.js';
 import { maximumFishQuantity, rollFishingCategory, rollFishingRarity, rollFishQuantity } from '../config/fishingProbability.js';
-import { collapsePlayerBuffs } from '../services/buffs.js';
+import { collapsePlayerBuffs, effectiveFishingAttribute, globalBuffPurchaserIdentities } from '../services/buffs.js';
 import { withPlayerLock } from '../services/playerLock.js';
+import { experienceBuffPartitions, experienceEventNames, isEventExperienceBuff } from '../services/experienceEvents.js';
+import { isTournamentCatchInWindow } from '../services/tournamentTiming.js';
 import {
   computeRareFishHardPity,
   loadPityReductionPercent,
   loadPlayerPityState,
+  PITY_LUCK_BASELINE,
   PlayerPityState,
   savePlayerPityState,
 } from '../services/rareFishPity.js';
 import { recordWeeklyTournamentScoresTx } from '../services/tournamentScoring.js';
+import {
+  canRecordPersonalTournamentScore,
+  personalTournamentCourse,
+} from '../services/personalTournaments.js';
 import { reincarnationTalentEffects } from '../services/reincarnationTalents.js';
 import { extractMagicStoneBonuses } from '../services/magicStone.js';
+import { applyGuildFishingTaxTx, summarizeFishingGold } from '../services/guildFishingTax.js';
+import { rollGoldChestReward } from '../config/goldChest.js';
+import { FISH_TITAN_SCALE, fishTitanMultiplierUnits, hasFishTitanValue, mergeFishTitanValues, publicFishTitanValues, type FishTitanValue } from '../config/fishTitanValue.js';
+import { addFishTitanValuesAfterCreditTx } from '../services/fishTitanValues.js';
 
 // 前端在标签页隐藏时每 60 秒才同步一次，且浏览器会对后台定时器节流（可能延迟到 1~2 分钟），
 // 阈值必须明显大于 60 秒，否则切换标签页就会被判定为离线。
@@ -91,6 +104,7 @@ export async function registerFishingRoutes(app: FastifyInstance) {
     const authPlayer = await requireAuth(req, reply);
 
     const outcome = await withPlayerLock(authPlayer.id, async (tx) => {
+      const pendingResults = await takePendingOfflineResultsTx(tx, authPlayer.id);
       const run = (await tx.select().from(schema.fishingRuns).where(and(
         eq(schema.fishingRuns.playerId, authPlayer.id),
         eq(schema.fishingRuns.status, 'running'),
@@ -99,9 +113,9 @@ export async function registerFishingRoutes(app: FastifyInstance) {
       if (!run) {
         return {
           run: null,
-          settledResults: [] as any[],
-          settledMode: 'online' as const,
-          useOfflineSummary: false,
+          settledResults: pendingResults,
+          settledMode: (pendingResults.length ? 'offline' : 'online') as 'online' | 'offline',
+          useOfflineSummary: pendingResults.length > 0,
         };
       }
 
@@ -115,12 +129,11 @@ export async function registerFishingRoutes(app: FastifyInstance) {
           ? (await tx.update(schema.fishingRuns).set({
               mode: 'online',
               lastSyncAt: new Date(),
-              nextCastAt: new Date(Date.now() + castInterval),
             }).where(eq(schema.fishingRuns.id, updatedRun.id)).returning())[0]
           : updatedRun;
         return {
           run: resumed,
-          settledResults: newResults,
+          settledResults: [...pendingResults, ...newResults],
           settledMode: 'offline' as const,
           useOfflineSummary: true,
         };
@@ -129,9 +142,9 @@ export async function registerFishingRoutes(app: FastifyInstance) {
       const { updatedRun, newResults } = await settleOnlineDueTx(tx, authPlayer.id, run, castInterval, run.mode);
       return {
         run: updatedRun,
-        settledResults: newResults,
-        settledMode: 'online' as const,
-        useOfflineSummary: false,
+        settledResults: [...pendingResults, ...newResults],
+        settledMode: (pendingResults.length ? 'offline' : 'online') as 'online' | 'offline',
+        useOfflineSummary: pendingResults.length > 0,
       };
     });
 
@@ -219,37 +232,56 @@ export async function registerFishingRoutes(app: FastifyInstance) {
     return { ...state, success: true };
   });
 
+  // 自定义统计：选择时长后从开始时刻单独累计收获，到时自动收尾。
+  for (const kind of ['start', 'stop'] as const) {
+    app.post(`/api/fishing/custom-statistics/${kind}`, async (req, reply) => {
+      const authPlayer = await requireAuth(req, reply);
+      if (kind === 'start') {
+        const body = z.object({ durationHours: z.number().int().min(1).max(24) }).parse(req.body ?? {});
+        const setting = await startCustomStatistics(authPlayer.id, body.durationHours);
+        return { current: setting.current, serverTime: new Date().toISOString() };
+      }
+      const setting = await stopCustomStatistics(authPlayer.id);
+      return { current: setting.current, serverTime: new Date().toISOString() };
+    });
+  }
+
   app.get('/api/fishing/state', async (req, reply) => {
     const authPlayer = await requireAuth(req, reply);
 
     const outcome = await withPlayerLock(authPlayer.id, async (tx) => {
+      const pendingResults = await takePendingOfflineResultsTx(tx, authPlayer.id);
       const run = (await tx.select().from(schema.fishingRuns).where(and(
         eq(schema.fishingRuns.playerId, authPlayer.id),
         eq(schema.fishingRuns.status, 'running'),
       )).orderBy(desc(schema.fishingRuns.startedAt)).limit(1))[0];
 
       if (!run) {
-        return { run: null, settledResults: [] as any[], settledMode: 'online' as const, wasOffline: false };
+        return { run: null, settledResults: pendingResults, wasOffline: pendingResults.length > 0 };
       }
 
       const castInterval = run.cycleDurationMs || 6000;
-      if (Date.now() - run.lastSyncAt.getTime() > OFFLINE_AFTER_MS) {
+      if (run.mode === 'offline' || Date.now() - run.lastSyncAt.getTime() > OFFLINE_AFTER_MS) {
         const { updatedRun, newResults } = await settleDueCastsTx(tx, authPlayer.id, run, castInterval);
-        return { run: updatedRun, settledResults: newResults, settledMode: 'offline' as const, wasOffline: true };
+        const resumed = updatedRun.status === 'running'
+          ? (await tx.update(schema.fishingRuns).set({ mode: 'online', lastSyncAt: new Date() })
+              .where(eq(schema.fishingRuns.id, updatedRun.id)).returning())[0]
+          : updatedRun;
+        return { run: resumed, settledResults: [...pendingResults, ...newResults], wasOffline: true };
       }
       if (run.nextCastAt && Date.now() >= run.nextCastAt.getTime()) {
         const { updatedRun, newResults } = await settleOnlineDueTx(tx, authPlayer.id, run, castInterval, run.mode);
-        return { run: updatedRun, settledResults: newResults, settledMode: 'online' as const, wasOffline: false };
+        return { run: updatedRun, settledResults: [...pendingResults, ...newResults], wasOffline: pendingResults.length > 0 };
       }
-      return { run, settledResults: [] as any[], settledMode: (run.mode === 'offline' ? 'offline' : 'online') as 'online' | 'offline', wasOffline: false };
+      return { run, settledResults: pendingResults, wasOffline: pendingResults.length > 0 };
     });
 
     if (outcome.settledResults.length > 0) {
       syncAchievementProgress(authPlayer.id).catch(() => {});
     }
 
-    const settlementOverride = outcome.wasOffline && outcome.settledResults.length > 0
-      ? await summarizeSettlement(outcome.settledResults, 'offline')
+    const settlementOverride = outcome.settledResults.length > 0
+      ? await summarizeSettlement(outcome.settledResults, outcome.wasOffline ? 'offline' : 'online')
       : undefined;
     return buildFishingState(authPlayer.id, outcome.run, settlementOverride);
   });
@@ -493,16 +525,15 @@ async function settleOnlineDueTx(
   ]);
 
   const results: any[] = [];
-  let gold = 0, exp = 0, fishQty = 0, relics = 0, chests = 0, gearCount = 0, guildTax = 0, partyExp = 0;
+  let exp = 0, fishQty = 0, relics = 0, chests = 0, gearCount = 0, partyExp = 0;
 
   for (let i = 0; i < due; i++) {
     const result = await rollCastTx(tx, playerId, run, snapshot, cache, mode, pityState, pityReductionPercent);
     if (!result) break;
     results.push(result);
-    gold += result.gold ?? 0;
     exp += result.experience ?? 0;
     partyExp += result.partyBonusExperience ?? 0;
-    fishQty += result.quantity ?? 0;
+    if (result.kind === 'fish') fishQty += result.quantity ?? 0;
     relics += result.relics ?? 0;
     chests += result.chests ?? 0;
     gearCount += result.gearCount ?? 0;
@@ -512,12 +543,16 @@ async function settleOnlineDueTx(
   if (actualCasts <= 0) {
     return { updatedRun: run, newResults: [] };
   }
+  const { gold, guildTaxGold, nonTaxableGold } = await applyGuildFishingTaxTx(tx, playerId, results);
+  snapshot.batchNonTaxableGold = Number(snapshot.batchNonTaxableGold ?? 0) + nonTaxableGold;
   await savePlayerPityState(playerId, pityState, tx);
 
   const existingResults = (run.results as any[]) ?? [];
-  const prevBatchCasts = Number(snapshot.batchCasts ?? existingResults.length);
+  const prevBatchCasts = Math.max(Number(snapshot.batchCasts ?? 0), existingResults.length, run.totalCasts - run.remainingCasts);
   snapshot.batchCasts = prevBatchCasts + actualCasts;
-  const mergedResults = [...existingResults, ...results].slice(-200);
+  const mergedResults = [...existingResults, ...results];
+  // 其他页面提前结算的离线记录，需要保留到钓鱼接口送出结算提示。
+  if (snapshot.pendingOfflineAfterCast === undefined) mergedResults.splice(0, Math.max(0, mergedResults.length - 200));
 
   const remaining = freeOnline ? run.remainingCasts : Math.max(0, run.remainingCasts - actualCasts);
   const ended = remaining <= 0;
@@ -540,7 +575,7 @@ async function settleOnlineDueTx(
       batchRelics: Number(run.batchRelics) + relics,
       batchChests: Number(run.batchChests) + chests,
       batchGearCount: Number(run.batchGearCount) + gearCount,
-      guildTaxGold: Number(run.guildTaxGold) + guildTax,
+      guildTaxGold: Number(run.guildTaxGold) + guildTaxGold,
       partyBonusExperience: Number(run.partyBonusExperience) + partyExp,
     })
     .where(eq(schema.fishingRuns.id, run.id))
@@ -558,7 +593,9 @@ async function settleDueCastsTx(
 ): Promise<{ updatedRun: typeof schema.fishingRuns.$inferSelect; newResults: any[] }> {
   const now = Date.now();
   const lastSync = run.lastSyncAt.getTime();
-  const due = Math.floor((now - lastSync) / castInterval);
+  // 沿用已经排定的下一杆时间，避免把上次同步时尚未满一杆的时间丢掉。
+  const baseNext = run.nextCastAt?.getTime() ?? lastSync + castInterval;
+  const due = Math.max(0, Math.floor((now - baseNext) / castInterval) + 1);
   if (due <= 0 || run.remainingCasts <= 0) {
     return { updatedRun: run, newResults: [] };
   }
@@ -581,17 +618,24 @@ async function settleDueCastsTx(
     endurance: num(liveCtx.stats.total.endurance),
   };
 
+  const liveBiome = liveCtx.playerBiomes.find(row => row.biomeId === biomeId);
+  if (liveBiome) snapshot.effects = {
+    ...(snapshot.effects ?? {}),
+    mapMasteryLevel: Number(liveBiome.masteryLevel ?? 0),
+    mapXpBonusBasisPoints: Number(liveBiome.xpBonusBasisPoints ?? 0),
+    mapDirectGoldBonusBasisPoints: Number(liveBiome.directGoldBonusBasisPoints ?? 0),
+  };
+
   const results: any[] = [];
-  let gold = 0, exp = 0, fishQty = 0, relics = 0, chests = 0, gearCount = 0, partyExp = 0;
+  let exp = 0, fishQty = 0, relics = 0, chests = 0, gearCount = 0, partyExp = 0;
 
   for (let i = 0; i < targetCasts; i++) {
     const result = await rollCastTx(tx, playerId, run, snapshot, cache, 'offline', pityState, pityReductionPercent);
     if (!result) break;
     results.push(result);
-    gold += result.gold ?? 0;
     exp += result.experience ?? 0;
     partyExp += result.partyBonusExperience ?? 0;
-    fishQty += result.quantity ?? 0;
+    if (result.kind === 'fish') fishQty += result.quantity ?? 0;
     relics += result.relics ?? 0;
     chests += result.chests ?? 0;
     gearCount += result.gearCount ?? 0;
@@ -601,31 +645,33 @@ async function settleDueCastsTx(
   if (actualCasts <= 0) {
     return { updatedRun: run, newResults: [] };
   }
+  const { gold, guildTaxGold, nonTaxableGold } = await applyGuildFishingTaxTx(tx, playerId, results);
+  snapshot.batchNonTaxableGold = Number(snapshot.batchNonTaxableGold ?? 0) + nonTaxableGold;
   await savePlayerPityState(playerId, pityState, tx);
 
   const remaining = Math.max(0, run.remainingCasts - actualCasts);
   const ended = remaining <= 0;
-  const advancedSyncAt = ended
-    ? new Date(now)
-    : new Date(Math.min(now, lastSync + actualCasts * castInterval));
-  const nextCastAt = ended ? null : new Date(advancedSyncAt.getTime() + castInterval);
+  const existingResults = (run.results as any[]) ?? [];
+  snapshot.batchCasts = Math.max(Number(snapshot.batchCasts ?? 0), existingResults.length, run.totalCasts - run.remainingCasts) + actualCasts;
+  const nextCastAt = ended ? null : new Date(baseNext + actualCasts * castInterval);
 
   const [updated] = await tx.update(schema.fishingRuns)
     .set({
       remainingCasts: remaining,
-      lastSyncAt: advancedSyncAt,
+      lastSyncAt: new Date(now),
       mode: 'offline',
       status: ended ? 'completed' : 'running',
       endedAt: ended ? new Date(now) : undefined,
       endReason: ended ? 'batch_completed' : undefined,
       snapshot,
-      results: [...((run.results as any[]) ?? []), ...results],
+      results: [...existingResults, ...results],
       batchGold: Number(run.batchGold) + gold,
       batchExperience: Number(run.batchExperience) + exp,
       batchFishQuantity: Number(run.batchFishQuantity) + fishQty,
       batchRelics: Number(run.batchRelics) + relics,
       batchChests: Number(run.batchChests) + chests,
       batchGearCount: Number(run.batchGearCount) + gearCount,
+      guildTaxGold: Number(run.guildTaxGold) + guildTaxGold,
       partyBonusExperience: Number(run.partyBonusExperience) + partyExp,
       nextCastAt,
     })
@@ -636,18 +682,42 @@ async function settleDueCastsTx(
   return { updatedRun: updated, newResults: results };
 }
 
+// 只取出尚未展示的离线记录；收益已经在原事务中到账，这里不重复发放。
+async function takePendingOfflineResultsTx(tx: any, playerId: string): Promise<any[]> {
+  const runs = await tx.select().from(schema.fishingRuns).where(and(
+    eq(schema.fishingRuns.playerId, playerId),
+    sql`${schema.fishingRuns.snapshot} ? 'pendingOfflineAfterCast'`,
+  )).orderBy(desc(schema.fishingRuns.startedAt));
+  const pendingResults: any[] = [];
+  for (const run of runs.reverse()) {
+    const snapshot: any = { ...run.snapshot };
+    const results: any[] = run.results ?? [];
+    const batchCasts = Math.max(Number(snapshot.batchCasts ?? 0), results.length, run.totalCasts - run.remainingCasts);
+    const from = Number(snapshot.pendingOfflineAfterCast);
+    if (Number.isFinite(from) && from >= 0) {
+      const offset = Math.max(0, from - (batchCasts - results.length));
+      pendingResults.push(...results.slice(offset).filter(result => result.mode === 'offline'));
+    }
+    delete snapshot.pendingOfflineAfterCast;
+    await tx.update(schema.fishingRuns).set({ snapshot, results: results.slice(-200) })
+      .where(eq(schema.fishingRuns.id, run.id));
+  }
+  return pendingResults;
+}
+
 export async function settleAllRunsTx(
   tx: any,
   playerId: string,
   endReason = 'stopped',
 ): Promise<{ results: any[]; mode: 'online' | 'offline' }> {
+  const pendingResults = await takePendingOfflineResultsTx(tx, playerId);
   const runs = await tx.select().from(schema.fishingRuns).where(and(
     eq(schema.fishingRuns.playerId, playerId),
     eq(schema.fishingRuns.status, 'running'),
   )).orderBy(desc(schema.fishingRuns.startedAt));
 
   if (!runs.length) {
-    return { results: [], mode: 'online' };
+    return { results: pendingResults, mode: pendingResults.length ? 'offline' : 'online' };
   }
 
   const primary = runs[0];
@@ -678,7 +748,50 @@ export async function settleAllRunsTx(
       eq(schema.fishingRuns.status, 'running'),
     ));
 
-  return { results: settledResults, mode: settledMode };
+  return {
+    results: [...pendingResults, ...settledResults],
+    mode: pendingResults.length ? 'offline' : settledMode,
+  };
+}
+
+/**
+ * 只结算"已经到期、但还没被结算"的抛竿，不结束当前这一轮。
+ * 供钓鱼页之外需要实时数据的页面调用（转生预览、属性面板等）：
+ * 打开页面时先把已到期的抛竿落库，保证「本轮奥秘鱼 / 鱼获点 / 等级」与真实进度一致。
+ * 返回本次结算到的抛竿条数（0 表示没有新的抛竿）。
+ */
+export async function settlePlayerDueCastsNow(playerId: string): Promise<number> {
+  const settled = await withPlayerLock(playerId, async (tx) => {
+    const run = (await tx.select().from(schema.fishingRuns).where(and(
+      eq(schema.fishingRuns.playerId, playerId),
+      eq(schema.fishingRuns.status, 'running'),
+    )).orderBy(desc(schema.fishingRuns.startedAt)).limit(1))[0];
+    if (!run) return 0;
+
+    const castInterval = run.cycleDurationMs || 6000;
+
+    if (run.mode === 'offline' || Date.now() - run.lastSyncAt.getTime() > OFFLINE_AFTER_MS) {
+      const { updatedRun, newResults } = await settleDueCastsTx(tx, playerId, run, castInterval);
+      if (!newResults.length) return 0;
+      const snapshot: any = { ...(updatedRun.snapshot ?? {}) };
+      snapshot.pendingOfflineAfterCast ??= Math.max(Number((run.snapshot as any)?.batchCasts ?? 0), (run.results ?? []).length, run.totalCasts - run.remainingCasts);
+      await tx.update(schema.fishingRuns).set({
+        snapshot,
+        ...(updatedRun.status === 'running' ? {
+          mode: 'online',
+          lastSyncAt: new Date(),
+        } : {}),
+      }).where(eq(schema.fishingRuns.id, updatedRun.id));
+      return newResults.length;
+    }
+
+    if (!run.nextCastAt || Date.now() < run.nextCastAt.getTime()) return 0;
+    const { newResults } = await settleOnlineDueTx(tx, playerId, run, castInterval, run.mode);
+    return newResults.length;
+  });
+
+  if (settled > 0) syncAchievementProgress(playerId).catch(() => {});
+  return settled;
 }
 
 async function rollCastTx(
@@ -782,22 +895,14 @@ async function rollCastTx(
   const livePersonalBuffs = collapsePlayerBuffs(
     activePlayerBuffRows.filter((row: any) => !!row.endsAt && new Date(row.endsAt) > nowDate),
   );
-  const liveGlobalBuffs = activeGlobalBuffRows.filter((row: any) => !!row.endsAt && new Date(row.endsAt) > nowDate);
+  const liveGlobalBuffs = activeGlobalBuffRows.filter((row: any) => !!row.endsAt && new Date(row.startsAt) <= nowDate && new Date(row.endsAt) > nowDate);
   const livePlayerBuffs = [...livePersonalBuffs, ...liveGlobalBuffs];
-  const strengthBuffBp = livePlayerBuffs
-    .filter((row: any) => row.buffType === 'strength')
-    .reduce((sum: number, row: any) => sum + Number(row.bonusBasisPoints ?? 0), 0);
-  const luckBuffBp = livePlayerBuffs
-    .filter((row: any) => row.buffType === 'luck')
-    .reduce((sum: number, row: any) => sum + Number(row.bonusBasisPoints ?? 0), 0);
   const personalGoldBuffBp = livePlayerBuffs
     .filter((row: any) => row.buffType === 'gold')
     .reduce((sum: number, row: any) => sum + Number(row.bonusBasisPoints ?? 0), 0);
-  const personalExpBuffBp = livePlayerBuffs
-    .filter((row: any) => row.buffType === 'experience')
-    .reduce((sum: number, row: any) => sum + Number(row.bonusBasisPoints ?? 0), 0);
-  const effectiveStrength = Math.floor(Math.max(0, Number(stats.strength ?? 0)) * (10_000 + Math.max(0, strengthBuffBp)) / 10_000);
-  const effectiveLuck = Math.floor(Math.max(0, Number(stats.luck ?? 0)) * (10_000 + Math.max(0, luckBuffBp)) / 10_000);
+  const { shopBasisPoints: personalExpBuffBp, eventBasisPoints: eventExpBuffBp } = experienceBuffPartitions(livePlayerBuffs);
+  const effectiveStrength = effectiveFishingAttribute(stats.strength, 'strength', livePlayerBuffs);
+  const effectiveLuck = effectiveFishingAttribute(stats.luck, 'luck', livePlayerBuffs);
 
   const rodEffect = rod?.specialEffect ?? null;
   const gearRodMultiplier = rodEffect?.kind === 'gear_weight' ? 1 + Number(rodEffect.value) / 10_000 : 1;
@@ -853,15 +958,24 @@ async function rollCastTx(
     }
   }
 
+  // 奥秘指引：使用道具后，接下来的抛竿强制产出奥秘品质鱼
+  const arcaneGuideCharges = await loadArcaneGuideCharges(playerId, tx);
+  const arcaneFishAvailable = (cache.fishByBiomeRarity.get(`${biomeId}:arcane`)?.length ?? 0) > 0;
+  const forcedByArcaneGuide = arcaneGuideCharges > 0 && arcaneFishAvailable;
+  if (forcedByArcaneGuide) {
+    rarity = 'arcane';
+    await consumeArcaneGuideCharge(playerId, tx);
+  }
+
   let forcedPityRarity: 'exotic' | 'arcane' | null = null;
-  if (pityState) {
+  if (!forcedByArcaneGuide && pityState) {
     const { exoticHardPityCasts, arcaneHardPityCasts } = computeRareFishHardPity({
       selectedLuck: effectiveLuck,
       bait,
       weather: w,
       pityReductionPercent,
-      exoticLuckCap: Number(reincEffects.strange_luck_cap ?? 50_000) || 50_000,
-      arcaneLuckCap: Number(reincEffects.mystery_luck_cap ?? 50_000) || 50_000,
+      exoticLuckCap: Number(reincEffects.strange_luck_cap ?? PITY_LUCK_BASELINE) || PITY_LUCK_BASELINE,
+      arcaneLuckCap: Number(reincEffects.mystery_luck_cap ?? PITY_LUCK_BASELINE) || PITY_LUCK_BASELINE,
     });
     if (arcaneHardPityCasts !== null && pityState.arcaneCurrentDryCasts + 1 >= arcaneHardPityCasts && (cache.fishByBiomeRarity.get(`${biomeId}:arcane`)?.length ?? 0) > 0) {
       forcedPityRarity = 'arcane';
@@ -879,7 +993,8 @@ async function rollCastTx(
   let chests = 0;
   let gearCount = 0;
   let gearId: string | null = null;
-  let resultKind: string = forcedPityRarity ? 'fish' : category;
+  let gearName: string | null = null;
+  let resultKind: string = (forcedPityRarity || forcedByArcaneGuide) ? 'fish' : category;
   let artifactId: string | null = null;
   let artifactName: string | null = null;
   let artifactLevel = 0;
@@ -900,7 +1015,7 @@ async function rollCastTx(
 
   const effectiveLuckForArtifact = Math.min(90_000, effectiveLuck + Math.max(0, Number(bait?.luck ?? 0)));
   const artifactDropChance = (1 + effectiveLuckForArtifact / 10_000) / 10_000;
-  if (!forcedPityRarity && Math.random() < artifactDropChance) {
+  if (!forcedPityRarity && !forcedByArcaneGuide && Math.random() < artifactDropChance) {
     const [artifactDefs, ownedArtifacts] = await Promise.all([
       tx.select().from(schema.lighthouseArtifacts).where(eq(schema.lighthouseArtifacts.isActive, true)),
       tx.select().from(schema.playerArtifacts).where(eq(schema.playerArtifacts.playerId, playerId)),
@@ -968,19 +1083,16 @@ async function rollCastTx(
         quantity += Math.floor(Number(reincEffects.mystery_extra));
       }
     }
-  } else if (resultKind === 'relic') {
-    relics = 1;
   } else if (resultKind === 'chest') {
     chests = 1;
-    await tx.insert(schema.playerChests).values({ playerId, chestId: 'rusted_gear_chest', quantity: 1 })
-      .onConflictDoUpdate({
-        target: [schema.playerChests.playerId, schema.playerChests.chestId],
-        set: { quantity: sql`${schema.playerChests.quantity} + 1` },
-      });
+    quantity = 1;
   } else if (resultKind === 'gear') {
-    gearCount = 1;
     const gear = await generateDroppedGearTx(tx, playerId, biomeId, rarityIndex, cache.gearTemplates);
-    gearId = gear?.id ?? null;
+    if (!gear) throw new AppError('GEAR_DROP_FAILED', '装备生成失败，请稍后重试。', 500);
+    gearId = gear.id;
+    gearName = gear.name;
+    gearCount = 1;
+    quantity = gearCount;
   }
 
   const effects = snapshot.effects ?? {};
@@ -1011,6 +1123,15 @@ async function rollCastTx(
   ) / 10_000;
   const shopGoldMult = 1 + personalGoldBuffBp / 10_000;
   directGold = Math.floor(directGold * masteryGoldMult * shopGoldMult);
+  if (resultKind === 'relic') {
+    // 遗物为额外收获，按本杆税前常规金币的 10% 向下取整，至少 1 枚。
+    relics = Math.max(1, Math.floor(directGold / 10));
+    quantity = relics;
+  }
+  const goldChest = resultKind === 'chest'
+    ? rollGoldChestReward(directGold, Number(reincEffects.chest_gold ?? 0))
+    : null;
+  const chestGold = goldChest?.chestGold ?? 0;
 
   const intelXpEffectBonus = 1 + Math.max(0, Number(reincEffects.intelligence_xp_effect ?? 0)) / 100;
   const intelMult = 1 + Math.min(10, Number(stats.intelligence ?? 0) / 100) * intelXpEffectBonus;
@@ -1043,6 +1164,7 @@ async function rollCastTx(
   ) / 10_000;
   const guildXpMult = 1 + (guildTotemXpBp + guildBiomeXpBp) / 10_000;
   const shopXpMult = 1 + personalExpBuffBp / 10_000;
+  const eventXpMult = Math.max(0, 1 + eventExpBuffBp / 10_000);
   const baseExp = Math.floor(
     (6.5 + Math.random() * 0.5) *
     levelMultiplier(playerLevel) *
@@ -1050,6 +1172,7 @@ async function rollCastTx(
     masteryXpMult *
     guildXpMult *
     shopXpMult *
+    eventXpMult *
     effectiveWeatherXpMult *
     intelMult,
   );
@@ -1112,7 +1235,7 @@ async function rollCastTx(
     id: randomUUID(),
     kind: resultKind,
     fishId: fishRow?.id ?? null,
-    name: fishRow?.name ?? (resultKind === 'artifact' ? (artifactName ?? '神器') : resultKind === 'carbon' ? '炉岩碳' : resultKind === 'relic' ? '遗物' : resultKind === 'chest' ? '锈蚀宝箱' : '装备'),
+    name: fishRow?.name ?? gearName ?? (resultKind === 'artifact' ? (artifactName ?? '神器') : resultKind === 'carbon' ? '炉岩碳' : resultKind === 'relic' ? '遗物' : resultKind === 'chest' ? '金币宝箱' : '装备'),
     gearId,
     artifactId,
     artifactLevel: artifactLevel > 0 ? artifactLevel : undefined,
@@ -1120,7 +1243,14 @@ async function rollCastTx(
     giftBoxCount: giftBoxCount > 0 ? giftBoxCount : undefined,
     rarity,
     quantity,
-    gold: directGold,
+    ...(resultKind === 'fish' && hasFishTitanValue(rarity) ? {
+      titanMultiplierUnits: fishTitanMultiplierUnits(effectiveStrength, rarity),
+      titanMultiplier: fishTitanMultiplierUnits(effectiveStrength, rarity) / FISH_TITAN_SCALE,
+    } : {}),
+    gold: directGold + chestGold,
+    directGoldGross: directGold,
+    nonTaxableGold: chestGold,
+    ...(goldChest ? { ...goldChest, autoOpened: true } : {}),
     experience: exp,
     partyBonusExperience,
     partyBonusBasisPoints,
@@ -1146,7 +1276,7 @@ async function generateDroppedGearTx(
   biomeId: string,
   rarityIndex: number,
   templates: (typeof schema.gearTemplates.$inferSelect)[],
-): Promise<{ id: string } | null> {
+): Promise<{ id: string; name: string } | null> {
   const eligible = templates.filter((t) => t.slot !== 'magic_stone');
   const pool = eligible.filter((t) => t.minRarityIndex <= rarityIndex && t.maxRarityIndex >= rarityIndex);
   const list = pool.length ? pool : eligible;
@@ -1187,9 +1317,9 @@ async function applyCastRewardsTx(tx: any, playerId: string, results: any[]) {
   const player = (await tx.select().from(schema.players).where(eq(schema.players.id, playerId)))[0];
   if (!player) return;
 
-  let gold = 0, exp = 0, fishQty = 0, relics = 0, relicDrops = 0, gearDrops = 0, chestDrops = 0, baitCost = 0, artifactLevelsGained = 0;
+  let gold = 0, exp = 0, fishQty = 0, relics = 0, relicDrops = 0, gearDrops = 0, chestDrops = 0, goldChestsOpened = 0, baitCost = 0, artifactLevelsGained = 0;
   const fishByRarity: Record<string, number> = {};
-  const fishAgg = new Map<string, { qty: number; firstAt: Date; lastAt: Date }>();
+  const fishAgg = new Map<string, { qty: number; firstAt: Date; lastAt: Date; titanValues: FishTitanValue[] }>();
 
   for (const r of results) {
     gold += r.gold ?? 0;
@@ -1199,6 +1329,7 @@ async function applyCastRewardsTx(tx: any, playerId: string, results: any[]) {
     if (rel > 0) relicDrops += 1;
     gearDrops += r.gearCount ?? 0;
     chestDrops += r.chests ?? 0;
+    if (r.kind === 'chest' && r.autoOpened) goldChestsOpened += r.chests ?? 0;
     baitCost += r.baitCost ?? 0;
     if (r.kind === 'artifact') artifactLevelsGained += 1;
     if (r.kind === 'fish' && r.fishId) {
@@ -1211,8 +1342,9 @@ async function applyCastRewardsTx(tx: any, playerId: string, results: any[]) {
         prev.qty += q;
         if (caughtDate > prev.lastAt) prev.lastAt = caughtDate;
       } else {
-        fishAgg.set(r.fishId, { qty: q, firstAt: caughtDate, lastAt: caughtDate });
+        fishAgg.set(r.fishId, { qty: q, firstAt: caughtDate, lastAt: caughtDate, titanValues: [] });
       }
+      if (hasFishTitanValue(r.rarity)) fishAgg.get(r.fishId)!.titanValues.push({ titanMultiplierUnits: r.titanMultiplierUnits ?? FISH_TITAN_SCALE, quantity: q });
     }
   }
 
@@ -1232,6 +1364,7 @@ async function applyCastRewardsTx(tx: any, playerId: string, results: any[]) {
         lastCaughtAt: info.lastAt,
       },
     });
+    await addFishTitanValuesAfterCreditTx(tx, playerId, fishId, mergeFishTitanValues(info.titanValues));
   }
 
   const MAX_PLAYER_LEVEL = 20_000;
@@ -1291,6 +1424,18 @@ async function applyCastRewardsTx(tx: any, playerId: string, results: any[]) {
     });
   }
 
+  // 自定义统计：从开始时刻单独累计（口径与每日统计一致）
+  await recordCustomStatisticsHarvest(tx, playerId, {
+    casts: results.length,
+    fishByRarity,
+    gear: gearDrops,
+    chests: chestDrops,
+    relics,
+    artifactLevels: artifactLevelsGained,
+    goldIncome: gold,
+    baitCost,
+  });
+
   await tx.update(schema.players).set({
     gold: sql`${schema.players.gold} + ${gold}`,
     experience: newExp,
@@ -1302,6 +1447,7 @@ async function applyCastRewardsTx(tx: any, playerId: string, results: any[]) {
     totalRelicDrops: sql`${schema.players.totalRelicDrops} + ${relicDrops}`,
     totalRelicQuantity: sql`${schema.players.totalRelicQuantity} + ${relics}`,
     totalChestsDropped: sql`${schema.players.totalChestsDropped} + ${chestDrops}`,
+    totalChestsOpened: sql`${schema.players.totalChestsOpened} + ${goldChestsOpened}`,
   }).where(eq(schema.players.id, playerId));
 
   // Aggregate per-dimension cast stats accurately across results
@@ -1435,7 +1581,7 @@ async function grantGuildFishingExpTx(tx: any, playerId: string, results: any[])
 
 async function scoreTournamentCatchesTx(tx: any, playerId: string, results: any[]) {
   const [activeTournaments, guildMember, compArtifacts, compBuffs] = await Promise.all([
-    tx.select().from(schema.tournaments).where(eq(schema.tournaments.status, 'active')),
+    tx.select().from(schema.tournaments).where(sql`${schema.tournaments.status} = 'active' OR (${schema.tournaments.type} = 'guild' AND ${schema.tournaments.status} = 'scheduled' AND ${schema.tournaments.startAt} <= now() AND ${schema.tournaments.endAt} > now())`),
     tx.select().from(schema.guildMembers).where(eq(schema.guildMembers.playerId, playerId)),
     tx.select({ level: schema.playerArtifacts.level, baseBonus: schema.lighthouseArtifacts.baseBonus })
       .from(schema.playerArtifacts)
@@ -1449,52 +1595,58 @@ async function scoreTournamentCatchesTx(tx: any, playerId: string, results: any[
   const buffBp = compBuffs.filter((b: any) => !!b.endsAt && new Date(b.endsAt) > now).reduce((sum: number, b: any) => sum + Number(b.bonusBasisPoints ?? 0), 0);
   const scoreMult = 1 + (artifactBp + buffBp) / 10_000;
 
-  for (const t of activeTournaments) {
-    const targets = (t.targets as Array<{ fishId: string; rarity: string; pointsPerFish: number }>) ?? [];
-    const targetMap = new Map(targets.map((tg) => [tg.fishId, tg]));
-    const caughtHere = results.filter((r) => r.kind === 'fish' && targetMap.has(r.fishId));
-    if (!caughtHere.length) continue;
+  for (const t of activeTournaments as (typeof schema.tournaments.$inferSelect)[]) {
+    const isPersonal = t.type === 'personal';
+    const guildId: string | undefined = t.type === 'guild' ? guildMember[0]?.guildId : undefined;
+    if (!isPersonal && !guildId) continue;
 
-    let rawPoints = 0;
-    for (const r of caughtHere) {
-      const tg = targetMap.get(r.fishId)!;
-      rawPoints += tg.pointsPerFish * (r.quantity ?? 1);
+    const possibleFishIds = new Set((t.targets ?? []).map((target) => target.fishId));
+    if (isPersonal) {
+      for (const target of personalTournamentCourse(t, 'rookie').targets) {
+        possibleFishIds.add(target.fishId);
+      }
     }
-    const points = Math.max(1, Math.round(rawPoints * scoreMult));
+    const candidates = results.filter((r) => r.kind === 'fish' && possibleFishIds.has(r.fishId));
+    if (!candidates.length) continue;
 
-    if (t.type === 'personal') {
-      const reg = (await tx.select().from(schema.tournamentRegistrations).where(and(
-        eq(schema.tournamentRegistrations.tournamentId, t.id),
-        eq(schema.tournamentRegistrations.playerId, playerId),
-      )))[0];
-      if (reg && reg.groupId) {
-        await tx.update(schema.tournamentRegistrations).set({ score: sql`${schema.tournamentRegistrations.score} + ${points}` })
-          .where(eq(schema.tournamentRegistrations.id, reg.id));
-        await tx.insert(schema.tournamentCatchEvents).values({
-          tournamentId: t.id,
-          playerId,
-          fishId: caughtHere[0].fishId,
-          points,
-          quantity: caughtHere.reduce((sum, r) => sum + (r.quantity ?? 1), 0),
-        });
-      }
-    } else if (t.type === 'guild' && guildMember[0]) {
-      const reg = (await tx.select().from(schema.tournamentRegistrations).where(and(
-        eq(schema.tournamentRegistrations.tournamentId, t.id),
-        eq(schema.tournamentRegistrations.guildId, guildMember[0].guildId),
-      )))[0];
-      if (reg) {
-        await tx.update(schema.tournamentRegistrations).set({ score: sql`${schema.tournamentRegistrations.score} + ${points}` })
-          .where(eq(schema.tournamentRegistrations.id, reg.id));
-        await tx.insert(schema.tournamentCatchEvents).values({
-          tournamentId: t.id,
-          playerId,
-          guildId: guildMember[0].guildId,
-          fishId: caughtHere[0].fishId,
-          points,
-          quantity: caughtHere.reduce((sum, r) => sum + (r.quantity ?? 1), 0),
-        });
-      }
+    const registration = (await tx.select().from(schema.tournamentRegistrations).where(and(
+      eq(schema.tournamentRegistrations.tournamentId, t.id),
+      guildId
+        ? eq(schema.tournamentRegistrations.guildId, guildId)
+        : eq(schema.tournamentRegistrations.playerId, playerId),
+    )))[0];
+    if (!registration || (isPersonal && !registration.groupId)) continue;
+
+    const course = isPersonal ? personalTournamentCourse(t, registration.groupId) : t;
+    const targetMap = new Map((course.targets ?? []).map((target) => [target.fishId, target]));
+    let rawPoints = 0;
+    const events: (typeof schema.tournamentCatchEvents.$inferInsert)[] = [];
+    for (const result of candidates) {
+      const target = targetMap.get(result.fishId);
+      if (!target || !isTournamentCatchInWindow(t, result.caughtAt) || (isPersonal && result.biomeId !== course.biomeId)) continue;
+      const quantity = result.quantity ?? 1;
+      const catchPoints = target.pointsPerFish * quantity;
+      rawPoints += catchPoints;
+      events.push({
+        tournamentId: t.id,
+        playerId,
+        guildId,
+        fishId: result.fishId,
+        points: Math.max(1, Math.round(catchPoints * scoreMult)),
+        quantity,
+      });
+    }
+    if (!events.length) continue;
+    if (isPersonal && !await canRecordPersonalTournamentScore(tx, t.id)) continue;
+
+    const points = Math.max(1, Math.round(rawPoints * scoreMult));
+    const [updated] = await tx.update(schema.tournamentRegistrations)
+      .set({ score: sql`${schema.tournamentRegistrations.score} + ${points}` })
+      .where(eq(schema.tournamentRegistrations.id, registration.id))
+      .returning({ id: schema.tournamentRegistrations.id });
+    if (!updated) continue;
+    for (const event of events) {
+      await tx.insert(schema.tournamentCatchEvents).values(event);
     }
   }
 }
@@ -1677,7 +1829,7 @@ export async function fishingExtras(playerId: string, conn: any = db) {
   const fishingEntitlement = entitlements.find((item: any) => item.productId === 'unlimited-online-fishing' && item.isActive && !!item.endsAt && item.endsAt > new Date());
   return {
     dailyHarvest,
-    customStatistics: null,
+    customStatistics: (await loadCustomStatistics(playerId, conn)).current,
     latestMarketTradeAt: null,
     latestMarketFishTradeAt: null,
     latestMarketGearTradeAt: null,
@@ -1752,7 +1904,7 @@ async function activeBuffsFor(playerId: string, conn: any = db) {
     (typeof schema.shopBuffs.$inferSelect)[],
   ] = await Promise.all([
     conn.select().from(schema.playerBuffs).where(and(eq(schema.playerBuffs.playerId, playerId), gt(schema.playerBuffs.endsAt, now))),
-    conn.select().from(schema.globalBuffs).where(gt(schema.globalBuffs.endsAt, now)),
+    conn.select().from(schema.globalBuffs).where(and(lte(schema.globalBuffs.startsAt, now), gt(schema.globalBuffs.endsAt, now))),
     conn.select().from(schema.shopBuffs),
   ]);
   const out: any[] = [];
@@ -1762,13 +1914,18 @@ async function activeBuffsFor(playerId: string, conn: any = db) {
       ? shopCatalog.find((item) => !item.isGlobal && item.buffCategory === b.buffType && item.bonusBasisPoints === b.bonusBasisPoints)
       : null;
     const shop = isPersonalShop ? (matched?.shop ?? 'relic') : undefined;
+    const lighthouseName = b.source === 'lighthouse'
+      ? ({ experience: '灯塔经验祝福', gold: '灯塔金币祝福', competition: '灯塔竞潮祝福' } as Record<string, string>)[b.buffType] ?? '灯塔祝福'
+      : null;
     out.push({
       id: b.id,
       source: isPersonalShop ? 'personal_shop' : b.source,
       ...(shop ? { shop } : {}),
       buffType: b.buffType,
-      displayTag: matched?.name ?? displayTag(b.buffType, b.bonusBasisPoints),
-      displayDescription: isPersonalShop
+      displayTag: lighthouseName ?? matched?.name ?? displayTag(b.buffType, b.bonusBasisPoints),
+      displayDescription: lighthouseName
+        ? `灯塔抽奖获得的${displayTag(b.buffType, b.bonusBasisPoints)}`
+        : isPersonalShop
         ? (shop === 'relic' ? '遗物商店个人增益' : '奥秘碎片商店个人增益')
         : `个人${displayTag(b.buffType, b.bonusBasisPoints)}`,
       bonusBasisPoints: b.bonusBasisPoints,
@@ -1778,18 +1935,22 @@ async function activeBuffsFor(playerId: string, conn: any = db) {
       purchaser: null,
     });
   }
+  const purchaserIdentities = await globalBuffPurchaserIdentities(globalBuffs.flatMap(buff => buff.purchaserId ? [buff.purchaserId] : []), conn);
+  const eventNames = await experienceEventNames(globalBuffs.filter(isEventExperienceBuff).map(buff => buff.id), conn);
   for (const b of globalBuffs) {
+    const isExperienceEvent = isEventExperienceBuff(b);
+    const matched = isExperienceEvent ? null : shopCatalog.find((item) => item.isGlobal && item.buffCategory === b.buffType && item.bonusBasisPoints === b.bonusBasisPoints);
     out.push({
       id: b.id,
-      source: 'player_shop',
+      source: isExperienceEvent ? 'admin_event' : b.purchaserId ? 'player_shop' : 'admin',
       buffType: b.buffType,
-      displayTag: displayTag(b.buffType, b.bonusBasisPoints),
-      displayDescription: `玩家购买的全服${displayTag(b.buffType, b.bonusBasisPoints)}`,
+      displayTag: isExperienceEvent ? eventNames.get(b.id) ?? '活动经验加成' : matched?.name ?? displayTag(b.buffType, b.bonusBasisPoints),
+      displayDescription: isExperienceEvent ? '全服活动经验加成' : matched?.description ?? `玩家购买的全服${displayTag(b.buffType, b.bonusBasisPoints)}`,
       bonusBasisPoints: b.bonusBasisPoints,
       startsAt: b.startsAt.toISOString(),
       endsAt: b.endsAt.toISOString(),
       status: 'active',
-      purchaser: null,
+      purchaser: b.purchaserId ? purchaserIdentities.get(b.purchaserId) ?? null : null,
     });
   }
   return out;
@@ -1798,6 +1959,7 @@ async function activeBuffsFor(playerId: string, conn: any = db) {
 function displayTag(buffType: string, bp: number): string {
   const names: Record<string, string> = {
     experience: '经验', gold: '金币', strength: '力量', intelligence: '智力', luck: '运气', endurance: '耐力',
+    competition: '竞潮祝福',
   };
   const sign = bp >= 0 ? '+' : '';
   return `${names[buffType] ?? buffType} ${sign}${bp / 100}%`;
@@ -1812,11 +1974,15 @@ async function arcaneSacrificeState(conn: any = db) {
   ]);
   const completed = rounds.filter((r: any) => r.status === 'completed');
   const current = rounds.find((r: any) => r.status === 'open');
-  const surge = completed[completed.length - 1];
+  const nowTs = new Date();
+  // 涌流在达标时即生效（宽限期内轮次仍是 open），因此按 effectEndsAt 取最晚的一轮
+  const surge = rounds
+    .filter((r: any) => r.effectEndsAt && r.effectEndsAt > nowTs)
+    .sort((a: any, b: any) => b.effectEndsAt.getTime() - a.effectEndsAt.getTime())[0];
   const nextTypes = ['fish', 'gold', 'relic'];
   const nextResourceType = current
     ? nextTypes[(Math.max(0, nextTypes.indexOf(current.resourceType)) + 1) % 3]
-    : nextTypes[completed.length % 3];
+    : nextTypes[rounds.length % 3];
 
   const now = new Date();
   let surgeOut: any = surge && surge.effectEndsAt && surge.effectEndsAt > now
@@ -1845,7 +2011,7 @@ async function arcaneSacrificeState(conn: any = db) {
     resourceType: current?.resourceType ?? null,
     nextResourceType,
     roundNumber: current?.roundNumber ?? null,
-    completedRounds: completed.length,
+    completedRounds: Math.min(2, rounds.filter((r: any) => r.status === 'completed' || !!r.completedAt).length),
     settledRounds: completed.length,
     target: current?.target ?? null,
     progress: current?.progress ?? 0,
@@ -1916,11 +2082,13 @@ export async function summarizeSettlement(results: any[], mode: 'online' | 'offl
   }>();
   const gear: any[] = [];
   const chests: any[] = [];
-  let gold = 0, experience = 0, relics = 0;
+  let experience = 0, relics = 0, chestCount = 0, chestGold = 0, goldChestsOpened = 0;
   for (const result of results) {
-    gold += result.gold ?? 0;
     experience += result.experience ?? 0;
     relics += result.relics ?? 0;
+    chestCount += Number(result.chests ?? 0);
+    chestGold += Number(result.chestGold ?? 0);
+    if (result.kind === 'chest' && result.autoOpened) goldChestsOpened += Number(result.chests ?? 0);
     if (result.fishId) {
       const definition = definitionMap.get(result.fishId);
       const quantity = result.quantity ?? 1;
@@ -1938,11 +2106,17 @@ export async function summarizeSettlement(results: any[], mode: 'online' | 'offl
         titanValues: [],
       };
       entry.quantity += quantity;
-      entry.totalSellValue += sellPrice * quantity;
+      if (hasFishTitanValue(entry.rarity)) {
+        entry.titanValues = publicFishTitanValues(mergeFishTitanValues([
+          ...entry.titanValues,
+          { titanMultiplierUnits: result.titanMultiplierUnits ?? FISH_TITAN_SCALE, quantity },
+        ]), entry.quantity, sellPrice);
+        entry.totalSellValue = entry.titanValues.reduce((sum, value) => sum + value.totalSellValue, 0);
+      } else entry.totalSellValue += sellPrice * quantity;
       fish.set(result.fishId, entry);
     }
     if (result.gearId) gear.push({ id: result.gearId, name: result.name ?? '装备' });
-    if (result.chests > 0) chests.push({ id: 'chest', quantity: result.chests });
+    if (result.chests > 0 && !result.autoOpened) chests.push({ id: 'chest', quantity: result.chests });
   }
   const artifactMap = new Map<string, { artifactId: string; levelsGained: number; level: number }>();
   let totalCarbon = 0;
@@ -1984,12 +2158,9 @@ export async function summarizeSettlement(results: any[], mode: 'online' | 'offl
   const baitConsumed = [...baitConsumedMap.entries()].map(([baitId, quantity]) => ({ baitId, quantity }));
   return {
     mode,
+    ...(mode === 'offline' ? { offlineCause: 'inactivity' } : {}),
     castsResolved: results.length,
-    gold,
-    directGoldGross: gold,
-    guildTaxGold: 0,
-    directGoldNet: gold,
-    nonTaxableGold: 0,
+    ...summarizeFishingGold(results),
     experience,
     partyBonusExperience: partyBonusExperienceTotal,
     minimumEffectiveCrewCount: Number.isFinite(minCrew) ? minCrew : 1,
@@ -1997,6 +2168,9 @@ export async function summarizeSettlement(results: any[], mode: 'online' | 'offl
     fish: [...fish.values()],
     gear,
     chests,
+    chestCount,
+    chestGold,
+    goldChestsOpened,
     artifacts: [...artifactMap.values()],
     bonusItems,
     relics,
@@ -2019,6 +2193,7 @@ export async function buildFishingState(playerId: string, run: any, settlementOv
   const extras = await fishingExtras(playerId, conn);
   const playerRow = (await conn.select().from(schema.players).where(eq(schema.players.id, playerId)))[0];
   const results: any[] = run?.results ?? [];
+  const batchNonTaxableGold = Number(run?.snapshot?.batchNonTaxableGold ?? 0);
   const lastResult = results[results.length - 1] ?? null;
   let liveEffects = run ? normalizeRunEffects(run.snapshot?.effects ?? run.effects) : null;
   if (run && liveEffects) {
@@ -2074,6 +2249,10 @@ export async function buildFishingState(playerId: string, run: any, settlementOv
           ...liveEffects,
           guild: {
             ...baseGuild,
+            id: g.id,
+            name: g.name,
+            tag: g.tag,
+            taxRatePercent: g.taxRatePercent,
             experienceBonusBasisPoints: expTotemBp,
             biomeBoostExperienceBasisPoints: activeBoostForRun ? Number(activeBoostForRun.experienceBonusBasisPoints ?? 5000) : 0,
             biomeBoostEndsAt: activeBoostForRun?.endsAt ?? null,
@@ -2103,13 +2282,13 @@ export async function buildFishingState(playerId: string, run: any, settlementOv
     } : null,
     lastResult,
     batchSummary: run ? {
-      casts: Number(run.snapshot?.batchCasts ?? (run.results ?? []).length),
+      casts: Math.max(Number(run.snapshot?.batchCasts ?? 0), (run.results ?? []).length, run.totalCasts - run.remainingCasts),
       gold: run.batchGold,
       fishQuantity: run.batchFishQuantity,
       guildTaxGold: run.guildTaxGold,
-      directGoldNet: run.batchGold,
-      nonTaxableGold: 0,
-      directGoldGross: run.batchGold,
+      directGoldNet: Number(run.batchGold) - batchNonTaxableGold,
+      nonTaxableGold: batchNonTaxableGold,
+      directGoldGross: Number(run.batchGold) - batchNonTaxableGold + Number(run.guildTaxGold),
       partyBonusExperience: run.partyBonusExperience,
       experience: run.batchExperience,
       furnaceCarbon: (run.bonusItems ?? []).filter((item: any) => item.itemId === 'furnace_carbon').reduce((sum: number, item: any) => sum + Number(item.quantity ?? 0), 0),
@@ -2147,6 +2326,14 @@ export async function buildFishingState(playerId: string, run: any, settlementOv
       equippedRodId: playerRow.equippedRodId, marketAccessStatus: playerRow.marketAccessStatus,
       goldPenaltyTotal: playerRow.goldPenaltyTotal,
       acknowledgedGoldPenaltyTotal: playerRow.acknowledgedGoldPenaltyTotal,
+      // 实时属性（完整结构）随同步回传，避免钓鱼页停留在旧快照；
+      // 必须回传完整 stats（含 base/rod/gear 等），部分字段会覆盖会话结构导致属性面板崩溃
+      stats: await (async () => {
+        try {
+          const c = await loadPlayerContext(playerId, conn);
+          return c.stats;
+        } catch { return undefined; }
+      })(),
     } : null,
     serverTime: new Date().toISOString(),
   };

@@ -207,6 +207,34 @@ export function AdminSettingsTab({ toast }: { toast: Toast }) {
   const [qqCount, setQqCount] = useState(0);
   const [qqUpdatedAt, setQqUpdatedAt] = useState<string | null>(null);
   const [qqSaving, setQqSaving] = useState(false);
+  const [masteryLimits, setMasteryLimits] = useState<Record<string, number> | null>(null);
+  const [masteryMeta, setMasteryMeta] = useState<Record<string, any>>({});
+  const [masteryRarities, setMasteryRarities] = useState<string[]>([]);
+  const [masteryDefaults, setMasteryDefaults] = useState<Record<string, number>>({});
+  const [masteryUpdatedAt, setMasteryUpdatedAt] = useState<string | null>(null);
+  const [masterySaving, setMasterySaving] = useState(false);
+  const loadMasteryLimits = async () => {
+    try {
+      const r = await apiGet<any>('/api/admin/weekly-shop/mastery-limits');
+      setMasteryLimits(r.limits ?? null);
+      setMasteryMeta(r.meta ?? {});
+      setMasteryRarities(Array.isArray(r.rarities) ? r.rarities : []);
+      setMasteryDefaults(r.defaults ?? {});
+      setMasteryUpdatedAt(r.updatedAt ?? null);
+    } catch { /* ignore */ }
+  };
+  useEffect(() => { void loadMasteryLimits(); }, []);
+  const saveMasteryLimits = async () => {
+    if (!masteryLimits) return;
+    setMasterySaving(true);
+    try {
+      const r = await apiPut<any>('/api/admin/weekly-shop/mastery-limits', { limits: masteryLimits });
+      setMasteryLimits(r.limits ?? masteryLimits);
+      setMasteryUpdatedAt(r.updatedAt ?? null);
+      toast('专精兑换上限已保存，前台周赛商店立即生效');
+    } catch (e: any) { toast(`保存失败：${e.message}`); }
+    finally { setMasterySaving(false); }
+  };
   const loadQq = async () => {
     try {
       const r = await api<any>('/api/admin/qq-whitelist');
@@ -271,6 +299,53 @@ export function AdminSettingsTab({ toast }: { toast: Toast }) {
           <label>游戏名称<input value={branding.appName ?? ''} onChange={(e) => setBranding({ ...branding, appName: e.target.value })} /></label>
         </div>
         <div className="admin-toolbar"><button className="primary-button" type="button" onClick={() => saveStructured('site.branding', { appName: branding.appName ?? '' })}>保存站点配置</button></div>
+      </section>
+
+      <section className="admin-panel">
+        <h3>周赛商店 · 专精鱼兑换上限</h3>
+        <p className="muted">
+          控制玩家每周可从<b>周赛商店</b>兑换各稀有度「专精补给」的次数，填 <b>0</b> 表示本周下架该档位。保存后前台商店的「本周已兑 x / N」立即同步。
+          {masteryUpdatedAt ? `（上次更新 ${new Date(masteryUpdatedAt).toLocaleString('zh-CN')}）` : '（当前为默认值）'}
+        </p>
+        <div className="admin-form-card" style={{ display: 'grid', gridTemplateColumns: 'repeat(3, minmax(220px, 1fr))', gap: 12 }}>
+          {masteryRarities.map((rarity) => {
+            const meta = masteryMeta[rarity] ?? {};
+            const value = masteryLimits?.[rarity] ?? masteryDefaults[rarity] ?? 0;
+            const changed = masteryLimits != null && value !== masteryDefaults[rarity];
+            return (
+              <label key={rarity}>
+                <span style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
+                  <b style={{ color: 'var(--text)' }}>{meta.label ?? rarity}专精</b>
+                  <small className="muted">{meta.price ? `${meta.price.toLocaleString('zh-CN')} 积分 / 次` : ''}</small>
+                </span>
+                <input
+                  type="number"
+                  min={0}
+                  step={1}
+                  value={value}
+                  onChange={(e) => setMasteryLimits({ ...(masteryLimits ?? masteryDefaults), [rarity]: Math.max(0, Math.round(Number(e.target.value) || 0)) })}
+                />
+                <small className="muted">
+                  每周上限{changed ? ` · 默认 ${masteryDefaults[rarity]}` : ''}
+                  {meta.progressQuantity ? ` · 单次 +${Number(meta.progressQuantity).toLocaleString('zh-CN')} 进度` : ''}
+                </small>
+              </label>
+            );
+          })}
+        </div>
+        <div className="admin-toolbar">
+          <button className="primary-button" type="button" disabled={masterySaving || !masteryLimits} onClick={saveMasteryLimits}>
+            {masterySaving ? '保存中…' : '保存兑换上限'}
+          </button>
+          <button
+            className="secondary-button"
+            type="button"
+            disabled={masterySaving}
+            onClick={() => { setMasteryLimits({ ...masteryDefaults }); toast('已填入默认值，点击「保存兑换上限」后生效'); }}
+          >
+            恢复默认值
+          </button>
+        </div>
       </section>
 
       <section className="admin-panel">

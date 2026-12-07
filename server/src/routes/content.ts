@@ -8,12 +8,15 @@ import { buildSession } from './auth.js';
 import { AppError } from '../util/errors.js';
 import { RARITIES, RARITY_ORDER, GEAR_SLOTS } from '../constants.js';
 import { loadPlayerContext } from '../services/playerState.js';
-import { getWeatherForBiome, nextCycleStart } from '../services/weather.js';
+import { getWeatherForBiome, getWeatherForBiomes, nextCycleStart } from '../services/weather.js';
 import { publicSiteConfig } from '../services/siteConfig.js';
 import { withPlayerLock } from '../services/playerLock.js';
 import { settleAllRunsTx, buildFishingState, summarizeSettlement, startFishingRunTx } from './fishing.js';
 import { syncAchievementProgress } from '../services/achievements.js';
 import { computeRareFishHardPity, loadPityReductionPercent, loadPlayerPityState } from '../services/rareFishPity.js';
+import { reincarnationTalentEffects } from '../services/reincarnationTalents.js';
+import { extractMagicStoneBonuses } from '../services/magicStone.js';
+import { collapsePlayerBuffs, effectiveFishingAttribute } from '../services/buffs.js';
 
 export async function registerContentRoutes(app: FastifyInstance) {
   app.get('/api/avatars/:avatarId/image', async (req, reply) => {
@@ -135,12 +138,14 @@ export async function registerContentRoutes(app: FastifyInstance) {
     }
 
     const playerBiomeMap = new Map(playerBiomes.map((pb) => [pb.biomeId, pb]));
+    const weatherByBiome = await getWeatherForBiomes(biomes.map(biome => biome.id));
     const out = [];
     for (const b of biomes) {
       const pb = playerBiomeMap.get(b.id);
       const unlocked = b.id === 'b_001' || (pb?.isUnlocked ?? false);
-      const { weather, startedAt, endsAt } = await getWeatherForBiome(b.id);
-      const activeComp = activeTournaments.filter((t) => t.biomeId === b.id);
+      const { weather, startedAt, endsAt } = weatherByBiome.get(b.id)!;
+      const activeComp = activeTournaments.filter((t) =>
+        t.biomeId === b.id || (t.type === 'personal' && t.rookieBiomeId === b.id));
       const activeBoost = guildBoostMap.get(b.id);
       out.push({
         id: b.id,
@@ -163,12 +168,14 @@ export async function registerContentRoutes(app: FastifyInstance) {
           weatherId: weather.id,
           name: weather.name,
           effect: weather.effect,
+          xpBonusBasisPoints: Math.round((weather.xpMultiplier - 1) * 10_000),
           startedAt: startedAt.toISOString(),
           endsAt: endsAt.toISOString(),
         },
       });
     }
-    return { biomes: out, nextRefreshAt: nextCycleStart().toISOString(), serverTime: new Date().toISOString() };
+    const nextRefreshAt = Math.min(Date.now() + 30_000, nextCycleStart().getTime(), ...[...weatherByBiome.values()].map(state => state.endsAt.getTime()));
+    return { biomes: out, nextRefreshAt: new Date(nextRefreshAt).toISOString(), serverTime: new Date().toISOString() };
   });
 
   app.post('/api/biomes/:biomeId/unlock', async (req, reply) => {
@@ -336,7 +343,7 @@ export async function registerContentRoutes(app: FastifyInstance) {
         const hasEarlyAccess = isDualStat && hasDualRodEarlyAccess;
         const stats = { strength: 0, intelligence: 0, luck: 0, endurance: 0 };
         for (const [k, v] of Object.entries(r.statPerLevel ?? {})) {
-          stats[k as keyof typeof stats] = (v as number) * Math.max(0, level - 1);
+          stats[k as keyof typeof stats] = (v as number) * Math.max(1, level);
         }
         const remainingLevels = isOwned ? Math.max(0, r.maxLevel - level) : 0;
         const upgradeLevels = [...new Set([1, 5, 10, 25, remainingLevels].filter((amount) => amount > 0 && amount <= remainingLevels))].sort((a, b) => a - b);
@@ -354,8 +361,8 @@ export async function registerContentRoutes(app: FastifyInstance) {
           hasEarlyAccess,
           level: isOwned ? level : null,
           nextUpgradeCost: upgradeOptions[0]?.cost ?? null,
-          resetRefundGold: isOwned ? Math.floor((owned?.investedGold ?? 0) * 0.75) : 0,
-          resetRefundBasisPoints: 7500,
+          resetRefundGold: isOwned ? Math.floor((owned?.investedGold ?? 0) * (player.freeRodResetCredits > 0 ? 1 : 0.75)) : 0,
+          resetRefundBasisPoints: player.freeRodResetCredits > 0 ? 10000 : 7500,
           upgradeOptions,
           stats,
         };
@@ -556,19 +563,30 @@ export async function registerContentRoutes(app: FastifyInstance) {
     const wMap = new Map(weatherCasts.map((x) => [x.weatherId, x.casts]));
     const relicDropCount = Math.max(Number(player.totalRelicDrops ?? 0), runsRelicDrops);
 
-    const [playerCtx, biomeWeather, baitRows, storedPity, pityReductionPercent] = await Promise.all([
+    const [playerCtx, biomeWeather, baitRows, storedPity, pityReductionPercent, contentReincRows, contentGearRows] = await Promise.all([
       loadPlayerContext(player.id),
       getWeatherForBiome(player.currentBiomeId),
       db.select().from(schema.baits).where(eq(schema.baits.id, player.selectedBaitId)),
       loadPlayerPityState(player.id),
       loadPityReductionPercent(player.id),
+      db.select().from(schema.globalSettings).where(eq(schema.globalSettings.key, `reincarnation:${player.id}`)),
+      db.select().from(schema.gearItems).where(eq(schema.gearItems.ownerId, player.id)),
     ]);
+    const contentTalentEffects = reincarnationTalentEffects(
+      ((contentReincRows[0]?.value as any)?.ranks) ?? { origin: 1 },
+      extractMagicStoneBonuses(contentGearRows).equipmentRanks,
+    );
     const activeWeatherDef = weatherDefs.find((w) => w.id === biomeWeather.weather.id) ?? null;
     const pityCalc = computeRareFishHardPity({
-      selectedLuck: playerCtx.stats.total.luck,
+      selectedLuck: effectiveFishingAttribute(playerCtx.stats.total.luck, 'luck', [
+        ...collapsePlayerBuffs(playerCtx.playerBuffs), ...playerCtx.globalBuffs,
+      ]),
       bait: baitRows[0] ?? null,
       weather: activeWeatherDef,
       pityReductionPercent,
+      // 与实盘抛竿保持一致：越界天赋抬高「保底计算用的运气上限」，否则页面会显示偏大的距离。
+      exoticLuckCap: Number(contentTalentEffects.strange_luck_cap ?? 0) || undefined,
+      arcaneLuckCap: Number(contentTalentEffects.mystery_luck_cap ?? 0) || undefined,
     });
     const finalExoticDry = storedPity.initialized ? storedPity.exoticCurrentDryCasts : exoticCurrentDry;
     const finalExoticMax = Math.max(storedPity.exoticMaxDryCasts, exoticMaxDry, finalExoticDry);
@@ -738,6 +756,8 @@ export async function registerContentRoutes(app: FastifyInstance) {
     const rodId = String((req.params as any).rodId);
 
     const { updatedPlayer, refund } = await withPlayerLock(authPlayer.id, async (tx) => {
+      const currentPlayer = (await tx.select().from(schema.players).where(eq(schema.players.id, authPlayer.id)).for('update'))[0];
+      if (!currentPlayer) throw new AppError('PLAYER_NOT_FOUND', '玩家不存在。', 404);
       const owned = (await tx.select().from(schema.playerRods).where(and(
         eq(schema.playerRods.playerId, authPlayer.id),
         eq(schema.playerRods.rodId, rodId),
@@ -745,7 +765,8 @@ export async function registerContentRoutes(app: FastifyInstance) {
       if (!owned?.isOwned) throw new AppError('ROD_NOT_OWNED', '尚未拥有该鱼竿。');
       if (owned.level <= 1) throw new AppError('ROD_NOT_UPGRADED', '鱼竿尚未升级。');
 
-      const refund = Math.floor(Number(owned.investedGold ?? 0) * 0.75);
+      const useFreeReset = currentPlayer.freeRodResetCredits > 0;
+      const refund = Math.floor(Number(owned.investedGold ?? 0) * (useFreeReset ? 1 : 0.75));
       const resetRows = await tx.update(schema.playerRods)
         .set({ level: 1, investedGold: 0, upgradeCount: 0 })
         .where(and(
@@ -757,7 +778,10 @@ export async function registerContentRoutes(app: FastifyInstance) {
       if (!resetRows.length) throw new AppError('ROD_NOT_UPGRADED', '鱼竿尚未升级。');
 
       const [updatedPlayer] = await tx.update(schema.players)
-        .set({ gold: sql`${schema.players.gold} + ${refund}` })
+        .set({
+          gold: sql`${schema.players.gold} + ${refund}`,
+          ...(useFreeReset ? { freeRodResetCredits: sql`${schema.players.freeRodResetCredits} - 1` } : {}),
+        })
         .where(eq(schema.players.id, authPlayer.id))
         .returning();
 

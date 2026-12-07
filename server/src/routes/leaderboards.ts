@@ -7,6 +7,7 @@ import { AppError } from '../util/errors.js';
 import { RARITY_ORDER, LEVEL_EXP_FORMULA } from '../constants.js';
 import { loadPlayerContext } from '../services/playerState.js';
 import { playersVisibleCond } from '../services/botVisibility.js';
+import { excludedPlayerIds } from '../services/leaderboardExclusion.js';
 import { chinaDate } from './auth.js';
 
 // 人机功能关闭时，榜单同时排除人机账号（见 services/botVisibility.ts）
@@ -86,6 +87,9 @@ export async function registerLeaderboardsRoutes(app: FastifyInstance) {
     } else {
       entries = await computeLeaderboard(category, Math.max(limit * 3, 200));
     }
+    // 历史快照里可能仍含名单内玩家，统一再过滤一次
+    const excluded = await excludedPlayerIds();
+    if (excluded.size) entries = entries.filter((e) => !excluded.has(e.playerId));
 
     const [players, avatars, titles, guildMembers, guilds] = await Promise.all([
       db.select().from(schema.players),

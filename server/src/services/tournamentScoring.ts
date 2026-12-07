@@ -59,15 +59,15 @@ export function weeklyCycleWindow(cycleSequence: number): { startAt: Date; endAt
 }
 
 export const WEEKLY_RARITY_POINTS: Record<string, number> = {
-  common: 10,
-  uncommon: 25,
-  fine: 60,
-  rare: 150,
-  epic: 400,
-  legendary: 1200,
-  mythic: 3000,
-  exotic: 10000,
-  arcane: 30000,
+  common: 1,
+  uncommon: 1,
+  fine: 1,
+  rare: 1,
+  epic: 1,
+  legendary: 500,
+  mythic: 2500,
+  exotic: 12000,
+  arcane: 50000,
 };
 
 export async function recordWeeklyTournamentScoresTx(tx: any, playerId: string, results: any[]): Promise<void> {
@@ -78,9 +78,9 @@ export async function recordWeeklyTournamentScoresTx(tx: any, playerId: string, 
   const cycleSequence = currentWeeklyCycleSequence(now);
   const groupRow = await assignWeeklyTournamentGroupTx(tx, cycleSequence, playerId);
 
-  // Per reelax.cn rules: weekly tournament scores per fish cast by rarity (not multiplied by fish quantity or personal/guild competition buffs).
+  // 每杆鱼获按稀有度计分，不乘鱼获条数或个人赛、公会赛加成。
   const events = fishCatches.map((c) => {
-    const pts = WEEKLY_RARITY_POINTS[String(c.rarity ?? 'common')] ?? 10;
+    const pts = WEEKLY_RARITY_POINTS[String(c.rarity ?? 'common')] ?? WEEKLY_RARITY_POINTS.common;
     const caughtAt = c.caughtAt ? new Date(c.caughtAt) : now;
     return {
       cycleSequence,

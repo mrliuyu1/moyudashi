@@ -85,12 +85,6 @@ export const EXCHANGE_LIMITS = {
   goldToFragmentStep: 150,
 };
 
-export const TOURNAMENT_GROUP_CONFIG = {
-  rookie: { name: '新星组', maxLevel: 49 },
-  wave: { name: '逐浪组', minLevel: 50, maxLevel: 499 },
-  tide: { name: '听潮组', minLevel: 500 },
-};
-
 export const ACHIEVEMENT_CATEGORIES = [
   { id: 'fishing', label: '垂钓' },
   { id: 'biomes', label: '地图' },

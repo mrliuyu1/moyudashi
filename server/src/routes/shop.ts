@@ -2,16 +2,21 @@ import { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { db } from '../db/client.js';
 import * as schema from '../db/schema.js';
-import { eq, and, gt, sql, desc, inArray } from 'drizzle-orm';
+import { eq, and, gt, lte, sql, desc, inArray } from 'drizzle-orm';
 import { requireAuth } from '../services/auth.js';
+import { loadConvenienceLighthouse, routeAssistantEnabled } from '../services/convenienceLighthouse.js';
 import { AppError } from '../util/errors.js';
 import { chinaDate } from './auth.js';
 import { EXCHANGE_LIMITS } from '../constants.js';
-import { collapsePlayerBuffs, grantGlobalBuff, grantPlayerBuff } from '../services/buffs.js';
+import { collapsePlayerBuffs, globalBuffPurchaserIdentities, grantGlobalBuff, grantPlayerBuff, nextGlobalBuffChangeAt } from '../services/buffs.js';
 import { getWeatherForBiome, nextCycleStart } from '../services/weather.js';
 import { loadPlayerContext } from '../services/playerState.js';
+import { personalTournamentCourse } from '../services/personalTournaments.js';
+import { checkInStatistics, dailyCheckInLeaderboard } from '../services/dailyCheckIn.js';
+import { experienceEventNames, isEventExperienceBuff } from '../services/experienceEvents.js';
 
 export async function registerShopRoutes(app: FastifyInstance) {
+  await loadConvenienceLighthouse();
   app.get('/api/shop', async (req, reply) => {
     const player = await requireAuth(req, reply);
     const q = req.query as any;
@@ -58,7 +63,8 @@ export async function registerShopRoutes(app: FastifyInstance) {
     const personalBuffs = await db.select().from(schema.playerBuffs).where(and(
       eq(schema.playerBuffs.playerId, player.id), gt(schema.playerBuffs.endsAt, now),
     ));
-    const globalBuffs = await db.select().from(schema.globalBuffs).where(gt(schema.globalBuffs.endsAt, now));
+    const globalBuffs = await db.select().from(schema.globalBuffs).where(and(lte(schema.globalBuffs.startsAt, now), gt(schema.globalBuffs.endsAt, now)));
+    const eventNames = await experienceEventNames(globalBuffs.filter(isEventExperienceBuff).map(buff => buff.id));
 
     const exchangeQuotes = {
       goldToRelic: await exchangeQuote('goldToRelic'),
@@ -77,9 +83,9 @@ export async function registerShopRoutes(app: FastifyInstance) {
       totalItems,
       balances,
       personalBuffs: collapsePlayerBuffs(personalBuffs).map((b) => buffPublic(b, shop)),
-      globalBuffs: globalBuffs.map((b) => buffPublic(b, shop)),
+      globalBuffs: globalBuffs.map((b) => buffPublic(b, shop, eventNames)),
       exchangeQuotes,
-      nextStateChangeAt: null,
+      nextStateChangeAt: nextGlobalBuffChangeAt(queue, now),
       queue: queue.slice((queuePage - 1) * queueLimit, queuePage * queueLimit),
       queuePage,
       queueTotalPages: Math.max(1, Math.ceil(queue.length / queueLimit)),
@@ -101,7 +107,7 @@ export async function registerShopRoutes(app: FastifyInstance) {
       db.select().from(schema.shopBuffs).where(eq(schema.shopBuffs.shop, tab)).orderBy(schema.shopBuffs.orderIndex),
       tab === 'relic' ? db.select().from(schema.avatars).where(eq(schema.avatars.source, 'shop')).orderBy(schema.avatars.orderIndex) : Promise.resolve([]),
       db.select().from(schema.playerBuffs).where(and(eq(schema.playerBuffs.playerId, player.id), gt(schema.playerBuffs.endsAt, now))),
-      tab === 'fragment' ? db.select().from(schema.globalBuffs).where(gt(schema.globalBuffs.endsAt, now)).orderBy(schema.globalBuffs.startsAt) : Promise.resolve([]),
+      tab === 'fragment' ? db.select().from(schema.globalBuffs).where(and(eq(schema.globalBuffs.buffType, 'experience'), gt(schema.globalBuffs.endsAt, now))).orderBy(schema.globalBuffs.startsAt) : Promise.resolve([]),
       tab === 'exchange' ? weeklyExchangeState(player.id) : Promise.resolve(null),
     ]);
     const buffProducts = buffs.map((item: any) => ({
@@ -140,25 +146,14 @@ export async function registerShopRoutes(app: FastifyInstance) {
     const totalPages = Math.max(1, Math.ceil(totalItems / limit));
     const start = (page - 1) * limit;
     const purchaserIds = [...new Set(activeGlobalBuffs.map((b) => b.purchaserId).filter((id): id is string => !!id))];
-    const purchaserRows = purchaserIds.length
-      ? await db.select().from(schema.players).where(sql`${schema.players.id} IN (${sql.join(purchaserIds.map((id) => sql`${id}`), sql`, `)})`)
-      : [];
-    const purchaserMap = new Map(purchaserRows.map((p) => [p.id, p]));
-    const mappedGlobalBuffs = activeGlobalBuffs.map((b, idx) => {
-      const p = b.purchaserId ? purchaserMap.get(b.purchaserId) : null;
+    const purchaserMap = await globalBuffPurchaserIdentities(purchaserIds);
+    const eventNames = await experienceEventNames(activeGlobalBuffs.filter(isEventExperienceBuff).map(buff => buff.id));
+    const mappedGlobalBuffs = activeGlobalBuffs.filter((b) => b.purchaserId !== null).map((b, idx) => {
       return {
         ...buffPublic(b, allShopBuffs),
         source: 'player_shop',
         queuePosition: idx + 1,
-        purchaser: {
-          publicId: p?.publicId ?? 0,
-          nickname: p?.nickname ?? '神秘钓手',
-          guildTag: null,
-          level: p?.level ?? 1,
-          avatar: { id: p?.avatarId ?? 'moonfall-scout', name: '钓手', imagePath: '/fish/b_001_common_01.webp', isActive: true },
-          equippedTitle: null,
-          nameStyle: { mode: p?.nameStyleMode ?? 'default', colors: p?.nameStyleColors ?? [], angle: p?.nameStyleAngle ?? undefined },
-        },
+        purchaser: purchaserMap.get(b.purchaserId!) ?? null,
       };
     });
     return {
@@ -171,8 +166,8 @@ export async function registerShopRoutes(app: FastifyInstance) {
       balances: { gold: player.gold, relics: player.relics, fragments: player.fragments },
       personalBuffs: collapsePlayerBuffs(personalBuffs).map((b) => buffPublic(b, allShopBuffs)),
       globalBuffs: tab === 'fragment' ? {
-        activePlayerBuff: mappedGlobalBuffs[0] ?? null,
-        activeAdminBuffs: [],
+        activePlayerBuff: mappedGlobalBuffs.find((buff) => buff.status === 'active') ?? null,
+        activeAdminBuffs: activeGlobalBuffs.filter((buff) => buff.purchaserId === null && buff.startsAt <= now).map((buff) => buffPublic(buff, allShopBuffs, eventNames)),
         queue: mappedGlobalBuffs.slice((queuePage - 1) * queueLimit, queuePage * queueLimit),
         queuePage,
         queueTotalPages: Math.max(1, Math.ceil(mappedGlobalBuffs.length / queueLimit)),
@@ -180,7 +175,7 @@ export async function registerShopRoutes(app: FastifyInstance) {
       } : null,
       exchangeQuotes: weeklyState?.exchangeQuotes ?? [],
       fragmentExchange: weeklyState?.fragmentExchange ?? null,
-      nextStateChangeAt: weeklyState?.nextStateChangeAt ?? null,
+      nextStateChangeAt: tab === 'fragment' ? nextGlobalBuffChangeAt(activeGlobalBuffs, now) : weeklyState?.nextStateChangeAt ?? null,
       serverTime: new Date().toISOString(),
     };
   });
@@ -225,7 +220,11 @@ export async function registerShopRoutes(app: FastifyInstance) {
     let grantedPersonalBuff: any = null;
     let grantedGlobalBuff: any = null;
     await db.transaction(async (tx) => {
-      await tx.update(schema.players).set({ [currency]: sql`${currency === 'relics' ? schema.players.relics : schema.players.fragments} - ${totalPrice}` }).where(eq(schema.players.id, player.id));
+      const [paid] = await tx.update(schema.players)
+        .set({ [currency]: sql`${currency === 'relics' ? schema.players.relics : schema.players.fragments} - ${totalPrice}` })
+        .where(and(eq(schema.players.id, player.id), sql`${currency === 'relics' ? schema.players.relics : schema.players.fragments} >= ${totalPrice}`))
+        .returning({ id: schema.players.id });
+      if (!paid) throw new AppError('INSUFFICIENT_FUNDS', '余额不足。');
       if (buff.isGlobal) {
         grantedGlobalBuff = await grantGlobalBuff(tx, {
           purchaserId: player.id,
@@ -274,8 +273,9 @@ export async function registerShopRoutes(app: FastifyInstance) {
         bonusBasisPoints: buff.bonusBasisPoints,
         startsAt: grantedGlobalBuff.startsAt.toISOString(),
         endsAt: grantedGlobalBuff.endsAt.toISOString(),
-        status: 'active',
-        purchaser: { id: player.id, nickname: player.nickname },
+        status: grantedGlobalBuff.startsAt > new Date() ? 'queued' : 'active',
+        queuePosition: grantedGlobalBuff.queuePosition,
+        purchaser: (await globalBuffPurchaserIdentities([player.id])).get(player.id),
       } : undefined,
     };
   });
@@ -393,13 +393,14 @@ export async function registerShopRoutes(app: FastifyInstance) {
   app.put('/api/convenience/route-assistant/enabled', async (req, reply) => {
     const player = await requireAuth(req, reply);
     const enabled = Boolean((req.body as any)?.enabled);
+    const lighthouse = await loadConvenienceLighthouse();
     const [entitlements, partyMemberRows] = await Promise.all([
       db.select().from(schema.convenienceEntitlements).where(eq(schema.convenienceEntitlements.playerId, player.id)),
       db.select().from(schema.partyBoatMembers).where(eq(schema.partyBoatMembers.playerId, player.id)),
     ]);
     const now = new Date();
     const route = entitlements.find((item) => item.productId === 'route-assistant' && item.isActive && !!item.endsAt && item.endsAt > now);
-    if (enabled && !route) throw new AppError('ROUTE_ASSISTANT_NOT_OWNED', '需要先购买航线助手。');
+    if (enabled && !route && !lighthouse.isLit) throw new AppError('ROUTE_ASSISTANT_NOT_OWNED', '需要先购买航线助手，或等待灯塔点亮。');
     const partyMember = partyMemberRows[0];
     if (enabled && partyMember && partyMember.role !== 'captain' && partyMember.role !== 'helm') {
       const currentSettings = await loadRouteSettings(player.id);
@@ -442,6 +443,9 @@ export async function registerShopRoutes(app: FastifyInstance) {
 
     const now = new Date();
     await db.transaction(async (tx) => {
+      // Serialize purchases with light extensions so neither can consume paid time.
+      await tx.execute(sql`select pg_advisory_xact_lock(731482901)`);
+      const lighthouse = await loadConvenienceLighthouse(now, tx);
       const [deducted] = await tx.update(schema.players)
         .set({ relics: sql`${schema.players.relics} - ${option.price}` })
         .where(and(eq(schema.players.id, player.id), sql`${schema.players.relics} >= ${option.price}`))
@@ -452,9 +456,11 @@ export async function registerShopRoutes(app: FastifyInstance) {
         eq(schema.convenienceEntitlements.playerId, player.id),
         eq(schema.convenienceEntitlements.productId, body.productId),
       )))[0];
-      const baseMs = existing?.endsAt && existing.endsAt.getTime() > now.getTime()
-        ? existing.endsAt.getTime()
-        : now.getTime();
+      const baseMs = Math.max(
+        now.getTime(),
+        existing?.isActive ? existing.endsAt?.getTime() ?? 0 : 0,
+        lighthouse.isLit && lighthouse.litUntil ? Date.parse(lighthouse.litUntil) : 0,
+      );
       const startsAt = new Date(baseMs);
       const endsAt = new Date(baseMs + option.durationSeconds * 1000);
 
@@ -490,6 +496,7 @@ export async function registerShopRoutes(app: FastifyInstance) {
   app.post('/api/route-assistant/travel', async (req, reply) => {
     const player = await requireAuth(req, reply);
     const now = new Date();
+    const lighthouse = await loadConvenienceLighthouse(now);
     const serverTime = now.toISOString();
     const reevaluateAt = nextCycleStart().toISOString();
 
@@ -501,7 +508,7 @@ export async function registerShopRoutes(app: FastifyInstance) {
     ]);
 
     const routeEntitlement = entitlements.find((item) => item.productId === 'route-assistant' && item.isActive && !!item.endsAt && item.endsAt > now);
-    const isEnabled = enabledRow[0]?.value === true;
+    const isEnabled = routeAssistantEnabled(lighthouse, !!routeEntitlement, enabledRow[0]);
     const partyMember = partyMemberRows[0] ?? null;
     const boat = partyMember
       ? (await db.select().from(schema.partyBoats).where(eq(schema.partyBoats.id, partyMember.boatId)))[0] ?? null
@@ -522,7 +529,7 @@ export async function registerShopRoutes(app: FastifyInstance) {
       serverTime,
     });
 
-    if (!routeEntitlement || !isEnabled || !settings.isAutoTravelEnabled) {
+    if ((!routeEntitlement && !lighthouse.isLit) || !isEnabled || !settings.isAutoTravelEnabled) {
       return idleResponse('disabled');
     }
     if (scope === 'party' && partyMember && partyMember.role !== 'captain' && partyMember.role !== 'helm') {
@@ -532,7 +539,11 @@ export async function registerShopRoutes(app: FastifyInstance) {
     const [allBiomes, playerBiomeRows, activeTournaments, guildMembershipRows] = await Promise.all([
       db.select().from(schema.biomes).orderBy(schema.biomes.orderIndex),
       db.select().from(schema.playerBiomes).where(eq(schema.playerBiomes.playerId, player.id)),
-      db.select().from(schema.tournaments).where(eq(schema.tournaments.status, 'active')),
+      db.select().from(schema.tournaments).where(and(
+        eq(schema.tournaments.status, 'active'),
+        lte(schema.tournaments.startAt, now),
+        gt(schema.tournaments.endAt, now),
+      )),
       db.select().from(schema.guildMembers).where(eq(schema.guildMembers.playerId, player.id)),
     ]);
 
@@ -540,6 +551,8 @@ export async function registerShopRoutes(app: FastifyInstance) {
     for (const pb of playerBiomeRows) {
       if (pb.isUnlocked) unlockedSet.add(pb.biomeId);
     }
+    const personallyUnlockedSet = new Set(unlockedSet);
+    const priorities = settings.priorities ?? ['competition', 'golden', 'experience'];
 
     if (scope === 'party' && boat && settings.isPartyAllMembersUnlockedOnly) {
       const crewRows = await db.select().from(schema.partyBoatMembers).where(eq(schema.partyBoatMembers.boatId, boat.id));
@@ -563,6 +576,7 @@ export async function registerShopRoutes(app: FastifyInstance) {
     }
 
     const candidates = allBiomes.filter((b) => unlockedSet.has(b.id));
+    const competitionUnlockedSet = priorities[0] === 'competition' ? personallyUnlockedSet : unlockedSet;
     if (candidates.length === 0) return idleResponse('no_unlocked_biomes');
 
     const guildMember = guildMembershipRows[0] ?? null;
@@ -588,26 +602,27 @@ export async function registerShopRoutes(app: FastifyInstance) {
     let targetBiomeId: string | null = null;
     let reason = 'no_route_change';
 
-    for (const priority of settings.priorities ?? ['competition', 'golden', 'experience']) {
+    for (const priority of priorities) {
       if (priority === 'competition') {
-        const matched = activeTournaments.find((t) => {
-          if (!t.biomeId || !unlockedSet.has(t.biomeId)) return false;
+        const competitionBiome = activeTournaments.map((t) => {
           if (t.type === 'guild' && guildMember) {
-            return tournamentRegs.some((r) => r.tournamentId === t.id && r.guildId === guildMember.guildId);
+            const registered = tournamentRegs.some((r) => r.tournamentId === t.id && r.guildId === guildMember.guildId);
+            return registered ? t.biomeId : null;
           }
           if (t.type === 'personal') {
-            return tournamentRegs.some((r) => r.tournamentId === t.id && r.playerId === player.id);
+            const registration = tournamentRegs.find((r) => r.tournamentId === t.id && r.playerId === player.id);
+            return registration?.groupId ? personalTournamentCourse(t, registration.groupId).biomeId : null;
           }
-          return false;
-        });
-        if (matched?.biomeId) {
-          targetBiomeId = matched.biomeId;
+          return null;
+        }).find((biomeId) => biomeId && competitionUnlockedSet.has(biomeId));
+        if (competitionBiome) {
+          targetBiomeId = competitionBiome;
           reason = 'competition';
           break;
         }
       } else if (priority === 'golden') {
         const goldenBiomes = candidates
-          .filter((b) => weatherByBiome.get(b.id)?.id === 'golden_tide')
+          .filter((b) => weatherByBiome.get(b.id)?.id === 'gilded_current')
           .sort((a, b) => b.orderIndex - a.orderIndex);
         if (goldenBiomes[0]) {
           targetBiomeId = goldenBiomes[0].id;
@@ -617,11 +632,11 @@ export async function registerShopRoutes(app: FastifyInstance) {
       } else if (priority === 'experience') {
         const scored = candidates
           .map((b) => {
-            const weatherBp = Number((weatherByBiome.get(b.id) as any)?.experienceBonusBasisPoints ?? 0);
-            const boostBp = activeBoostBiomeIds.has(b.id) ? 5000 : 0;
-            return { biome: b, score: weatherBp + boostBp };
+            const weatherMultiplier = Number(weatherByBiome.get(b.id)?.xpMultiplier ?? 1);
+            const guildMultiplier = activeBoostBiomeIds.has(b.id) ? 1.5 : 1;
+            return { biome: b, score: weatherMultiplier * guildMultiplier };
           })
-          .filter((x) => x.score > 0)
+          .filter((x) => x.score > 1)
           .sort((a, b) => b.score - a.score || b.biome.orderIndex - a.biome.orderIndex);
         if (scored[0]) {
           targetBiomeId = scored[0].biome.id;
@@ -843,7 +858,7 @@ export async function registerShopRoutes(app: FastifyInstance) {
       throw new AppError('INSUFFICIENT_FUNDS', '余额不足或低于保留阈值。');
     }
     const now = new Date();
-    const endsAt = new Date(now.getTime() + buff.durationSeconds * 1000);
+    let mergedEndsAt = new Date(now.getTime() + buff.durationSeconds * 1000);
     await db.transaction(async (tx) => {
       const [deducted] = await tx.update(schema.players)
         .set(currency === 'relics' ? { relics: sql`${schema.players.relics} - ${buff.price}` } : { fragments: sql`${schema.players.fragments} - ${buff.price}` })
@@ -853,11 +868,16 @@ export async function registerShopRoutes(app: FastifyInstance) {
         ))
         .returning();
       if (!deducted) throw new AppError('INSUFFICIENT_FUNDS', '余额不足。');
-      await tx.insert(schema.playerBuffs).values({ playerId: player.id, source: 'player_shop', buffType: buff.buffCategory, bonusBasisPoints: buff.bonusBasisPoints, startsAt: now, endsAt });
+      // 走合并服务：同类同档祝福剩余时长累加，合并为一条
+      const inserted = await grantPlayerBuff(tx, {
+        playerId: player.id, source: 'player_shop', buffType: buff.buffCategory,
+        bonusBasisPoints: buff.bonusBasisPoints, durationSeconds: buff.durationSeconds,
+      });
+      if (inserted?.endsAt) mergedEndsAt = inserted.endsAt;
     });
     return {
       balances: await balancesOf(player.id),
-      personalBuff: { id: crypto.randomUUID(), shop, category: buff.buffCategory, productId: buff.id, productName: buff.name, bonusBasisPoints: buff.bonusBasisPoints, startsAt: now.toISOString(), endsAt: endsAt.toISOString(), status: 'active' },
+      personalBuff: { id: crypto.randomUUID(), shop, category: buff.buffCategory, productId: buff.id, productName: buff.name, bonusBasisPoints: buff.bonusBasisPoints, startsAt: now.toISOString(), endsAt: mergedEndsAt.toISOString(), status: 'active' },
       serverTime: new Date().toISOString(),
     };
   });
@@ -908,26 +928,8 @@ export async function registerShopRoutes(app: FastifyInstance) {
 
   app.get('/api/daily-check-in/leaderboard', async (req, reply) => {
     const player = await requireAuth(req, reply);
-    const type = String((req.query as any)?.type ?? 'today');
-    const today = chinaDate();
-    const rows = await db.select().from(schema.dailyCheckIns).orderBy(desc(schema.dailyCheckIns.claimedAt)).limit(50);
-    const players = await db.select().from(schema.players);
-    const playerMap = new Map(players.map((item) => [item.id, item]));
-    const entries = rows.map((row, index) => {
-      const owner = playerMap.get(row.playerId);
-      return {
-        position: index + 1,
-        identity: {
-          publicId: owner?.publicId ?? 0, nickname: owner?.nickname ?? '未知玩家', guildTag: null, level: owner?.level ?? 0,
-          avatar: { id: owner?.avatarId ?? 'moonfall-scout', name: owner?.avatarId ?? 'moonfall-scout', imagePath: `/api/avatars/${owner?.avatarId ?? 'moonfall-scout'}/image`, isActive: true },
-          equippedTitle: null, nameStyle: { mode: owner?.nameStyleMode ?? 'default', colors: owner?.nameStyleColors ?? [], angle: owner?.nameStyleAngle ?? undefined },
-        },
-        streakDays: 0,
-        checkedInAt: row.claimedAt.toISOString(),
-        isCurrentPlayer: row.playerId === player.id,
-      };
-    });
-    return { chinaDate: today, type, entries, currentPlayer: entries.find((entry) => entry.isCurrentPlayer) ?? null, serverTime: new Date().toISOString() };
+    const query = z.object({ type: z.enum(['today', 'streak']).default('today'), limit: z.coerce.number().int().min(1).max(100).default(50) }).parse(req.query);
+    return dailyCheckInLeaderboard(player.id, query.type, chinaDate(), query.limit);
   });
 
   app.post('/api/daily-check-in/claim', async (req, reply) => {
@@ -1133,6 +1135,7 @@ async function upsertSetting(key: string, value: unknown) {
 
 async function convenienceState(playerId: string) {
   const now = new Date();
+  const lighthouse = await loadConvenienceLighthouse(now);
   const [entitlements, enabledRow, settings, playerRows, partyMemberRows] = await Promise.all([
     db.select().from(schema.convenienceEntitlements).where(eq(schema.convenienceEntitlements.playerId, playerId)),
     db.select().from(schema.globalSettings).where(eq(schema.globalSettings.key, `routeAssistant:${playerId}`)),
@@ -1143,13 +1146,16 @@ async function convenienceState(playerId: string) {
   const entMap = new Map(entitlements.map((item) => [item.productId, item]));
   const products = [
     { id: 'unlimited-online-fishing', name: '在线畅钓', description: '在线结算的每一杆不再消耗当前批次钓鱼次数。灯塔点亮期间全服免费，已购时长暂停消耗。', purchaseOptions: [{ durationDays: 1, durationSeconds: 86400, price: 100 }, { durationDays: 30, durationSeconds: 2592000, price: 1000 }] },
-    { id: 'route-assistant', name: '航线助手', description: '在网页保持在线时自动处理航线、鱼饵、签到和已开启的世界事件。', purchaseOptions: [{ durationDays: 1, durationSeconds: 86400, price: 100 }, { durationDays: 30, durationSeconds: 2592000, price: 1000 }] },
+    { id: 'route-assistant', name: '航线助手', description: '在网页保持在线时自动处理航线、鱼饵、签到和已开启的世界事件。灯塔点亮时免费并自动开启，可手动关闭；已购时长暂停消耗。', purchaseOptions: [{ durationDays: 1, durationSeconds: 86400, price: 100 }, { durationDays: 30, durationSeconds: 2592000, price: 1000 }] },
   ];
   const routeEntitlement = entMap.get('route-assistant');
   const routeOwned = !!routeEntitlement?.isActive && !!routeEntitlement.endsAt && routeEntitlement.endsAt > now;
-  const isEnabled = routeOwned && enabledRow[0]?.value === true;
+  const isEnabled = routeAssistantEnabled(lighthouse, routeOwned, enabledRow[0]);
 
   const partyMember = partyMemberRows[0] ?? null;
+  const effectiveSettings = partyMember && partyMember.role !== 'captain' && partyMember.role !== 'helm'
+    ? { ...settings, isAutoTravelEnabled: false }
+    : settings;
   let occupancy: {
     scope: 'personal' | 'party';
     canControlPartyTravel: boolean;
@@ -1190,7 +1196,8 @@ async function convenienceState(playerId: string) {
         db.select().from(schema.globalSettings).where(eq(schema.globalSettings.key, `routeAssistant:${ctrl.playerId}`)),
         db.select().from(schema.players).where(eq(schema.players.id, ctrl.playerId)),
       ]);
-      const active = !!cEnt[0]?.isActive && !!cEnt[0]?.endsAt && cEnt[0].endsAt > now && cEn[0]?.value === true;
+      const paidActive = !!cEnt[0]?.isActive && !!cEnt[0]?.endsAt && cEnt[0].endsAt > now;
+      const active = routeAssistantEnabled(lighthouse, paidActive, cEn[0]);
       if (active && cPlayer[0]) {
         occupant = { publicId: cPlayer[0].publicId, nickname: cPlayer[0].nickname };
         isCurrentPlayer = ctrl.playerId === playerId;
@@ -1210,15 +1217,25 @@ async function convenienceState(playerId: string) {
     products,
     entitlements: Object.fromEntries(products.map((product) => {
       const entitlement = entMap.get(product.id);
-      return [product.id, { productId: product.id, isActive: !!entitlement?.isActive && !!entitlement.endsAt && entitlement.endsAt > now, endsAt: entitlement?.endsAt?.toISOString() ?? null }];
+      const paidActive = !!entitlement?.isActive && !!entitlement.endsAt && entitlement.endsAt > now;
+      return [product.id, {
+        productId: product.id,
+        isActive: lighthouse.isLit || paidActive,
+        endsAt: lighthouse.isLit ? lighthouse.litUntil : entitlement?.endsAt?.toISOString() ?? null,
+        source: lighthouse.isLit ? 'lighthouse' : paidActive ? 'purchase' : null,
+        isPaused: lighthouse.isLit && paidActive,
+        paidRemainingSeconds: paidActive
+          ? Math.max(0, Math.ceil((entitlement.endsAt!.getTime() - (lighthouse.isLit ? Date.parse(lighthouse.litUntil!) : now.getTime())) / 1000))
+          : 0,
+      }];
     })),
     routeAssistant: {
       isEnabled,
-      isOperational: routeOwned && isEnabled,
-      settings,
+      isOperational: (routeOwned || lighthouse.isLit) && isEnabled,
+      settings: effectiveSettings,
       occupancy,
       allPartyMembersUnlockedBiomeIds,
-      dailyCheckInPlan: { chinaDate: chinaDate(), scheduledAt: null },
+      dailyCheckInPlan: { chinaDate: chinaDate(), scheduledAt: now.toISOString() },
     },
     balances: {
       gold: playerRows[0]?.gold ?? 0,
@@ -1236,22 +1253,20 @@ async function balancesOf(playerId: string) {
 
 async function dailyCheckInState(playerId: string) {
   const today = chinaDate();
-  const rows = await db.select().from(schema.dailyCheckIns).where(eq(schema.dailyCheckIns.playerId, playerId)).orderBy(desc(schema.dailyCheckIns.claimedAt));
+  const rows = await db.select().from(schema.dailyCheckIns).where(eq(schema.dailyCheckIns.playerId, playerId)).orderBy(desc(schema.dailyCheckIns.date), desc(schema.dailyCheckIns.claimedAt));
   const last = rows[0];
   const checkedToday = !!last && last.date === today;
-  let cycleIndex = 1;
-  let rewardDay = 1;
+  const statistics = checkInStatistics(rows.map(row => row.date), today);
+  let rewardDay = checkedToday ? last.rewardDay : 1;
   if (last) {
     const lastDate = new Date(`${last.date}T00:00:00+08:00`);
     const todayDate = new Date(`${today}T00:00:00+08:00`);
     const diffDays = Math.round((todayDate.getTime() - lastDate.getTime()) / 86400000);
-    if (diffDays <= 1 && !checkedToday) {
-      cycleIndex = last.cycleIndex % 7 + 1;
+    if (diffDays === 1 && !checkedToday) {
       rewardDay = (last.rewardDay % 7) + 1;
-    } else if (diffDays === 1 && checkedToday) {
-      cycleIndex = last.cycleIndex + 1;
     }
   }
+  const progressInCycle = checkedToday ? rewardDay : statistics.currentStreak > 0 && rewardDay > 1 ? rewardDay - 1 : 0;
   const rewards = [
     { dayIndex: 1, gold: 100000, relics: 50, fragments: 0, chest: null },
     { dayIndex: 2, gold: 100000, relics: 0, fragments: 10, chest: null },
@@ -1260,12 +1275,12 @@ async function dailyCheckInState(playerId: string) {
     { dayIndex: 5, gold: 0, relics: 0, fragments: 0, chest: { definitionId: 'mysterious_gear_chest', name: '神话宝箱', quantity: 1 } },
     { dayIndex: 6, gold: 0, relics: 0, fragments: 25, chest: null },
     { dayIndex: 7, gold: 0, relics: 0, fragments: 0, chest: { definitionId: 'arcane_gear_chest', name: '奥术宝箱', quantity: 1 } },
-  ].map((reward) => ({ ...reward, status: checkedToday && reward.dayIndex === rewardDay ? 'claimed' : last && reward.dayIndex <= last.rewardDay ? 'claimed' : 'locked' }));
+  ].map((reward) => ({ ...reward, status: reward.dayIndex <= progressInCycle ? 'claimed' : 'locked' }));
   return {
-    currentStreak: checkedToday ? cycleIndex : last ? last.cycleIndex : 0,
-    longestStreak: rows.length,
-    totalCheckIns: rows.length,
-    progressInCycle: checkedToday ? cycleIndex : 0,
+    currentStreak: statistics.currentStreak,
+    longestStreak: statistics.longestStreak,
+    totalCheckIns: statistics.totalCheckIns,
+    progressInCycle,
     nextRewardDay: rewardDay,
     checkedInToday: checkedToday,
     canClaim: !checkedToday,
@@ -1276,24 +1291,27 @@ async function dailyCheckInState(playerId: string) {
   };
 }
 
-function buffPublic(b: any, catalog: (typeof schema.shopBuffs.$inferSelect)[] = []) {
+function buffPublic(b: any, catalog: (typeof schema.shopBuffs.$inferSelect)[] = [], eventNames = new Map<string, string>()) {
   const isPersonalShop = b.source === 'personal_shop' || b.source === 'player_shop';
-  const matched = catalog.find((item) => !item.isGlobal && item.buffCategory === b.buffType && item.bonusBasisPoints === b.bonusBasisPoints);
+  const isGlobal = 'purchaserId' in b;
+  const isEvent = isEventExperienceBuff(b);
+  const eventName = isEvent ? eventNames.get(b.id) ?? '活动经验加成' : null;
+  const matched = isEvent ? undefined : catalog.find((item) => item.isGlobal === isGlobal && item.buffCategory === b.buffType && item.bonusBasisPoints === b.bonusBasisPoints);
   const shop = matched?.shop ?? (isPersonalShop ? 'relic' : null);
   return {
     id: b.id,
-    source: isPersonalShop ? 'personal_shop' : (b.source ?? 'player_shop'),
+    source: isEvent ? 'admin_event' : isPersonalShop ? 'personal_shop' : (b.source ?? 'player_shop'),
     shop,
     category: b.buffType,
     buffType: b.buffType,
     productId: matched?.id ?? null,
-    productName: matched?.name ?? (b.buffType === 'experience' ? '经验加成' : b.buffType === 'gold' ? '金币加成' : `${b.buffType}加成`),
-    displayTag: matched?.name ?? (b.buffType === 'experience' ? '经验加成' : b.buffType === 'gold' ? '金币加成' : `${b.buffType}加成`),
-    displayDescription: isPersonalShop ? (shop === 'relic' ? '遗物商店个人增益' : '奥秘碎片商店个人增益') : '',
+    productName: eventName ?? matched?.name ?? (b.buffType === 'experience' ? '经验加成' : b.buffType === 'gold' ? '金币加成' : `${b.buffType}加成`),
+    displayTag: eventName ?? matched?.name ?? (b.buffType === 'experience' ? '经验加成' : b.buffType === 'gold' ? '金币加成' : `${b.buffType}加成`),
+    displayDescription: isEvent ? '全服活动经验加成' : isPersonalShop ? (shop === 'relic' ? '遗物商店个人增益' : '奥秘碎片商店个人增益') : '',
     bonusBasisPoints: b.bonusBasisPoints,
     startsAt: b.startsAt?.toISOString() ?? null,
     endsAt: b.endsAt?.toISOString() ?? null,
-    status: b.endsAt && b.endsAt > new Date() ? 'active' : 'queued',
+    status: b.endsAt && b.endsAt <= new Date() ? 'expired' : b.startsAt && b.startsAt > new Date() ? 'queued' : 'active',
     purchaser: null,
   };
 }

@@ -1,6 +1,7 @@
 import { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { db } from '../db/client.js';
+import { takeFishTitanValuesAfterDebitTx } from '../services/fishTitanValues.js';
 import * as schema from '../db/schema.js';
 import { eq, and, sql, asc } from 'drizzle-orm';
 import { requireAuth } from '../services/auth.js';
@@ -8,6 +9,12 @@ import { buildSession } from './auth.js';
 import { AppError } from '../util/errors.js';
 import { QUEST_REROLL_COST } from '../constants.js';
 import { withPlayerLock } from '../services/playerLock.js';
+import { loadPlayerMasteryTargets } from '../services/personalMastery.js';
+import { advanceMasteryTx, loadMasteryObjectiveTx } from '../services/masteryProgress.js';
+import { masteryRewardBasisPoints } from '../config/masteryRewards.js';
+import { masteryPurchaseUnitPrice } from '../config/masteryPurchasePrice.js';
+import { planQuestReroll } from '../services/questReroll.js';
+import { playerTitles } from './player.js';
 
 export async function registerProgressionRoutes(app: FastifyInstance) {
   app.get('/api/quests', async (req, reply) => {
@@ -97,23 +104,17 @@ export async function registerProgressionRoutes(app: FastifyInstance) {
         throw new AppError('QUESTS_ALREADY_COMPLETED', '本周期任务已全部完成，无法重随。');
       }
 
+      const unlockedSet = new Set<string>(['b_001', ...playerBiomes.filter((pb: any) => pb.isUnlocked).map((pb: any) => pb.biomeId)]);
+      const replacements = planQuestReroll(templates, current, unlockedSet);
+      if (!replacements?.length) throw new AppError('QUEST_REROLL_UNAVAILABLE', '没有可用的不同任务，金币未扣除。');
+
       const [deducted] = await tx.update(schema.players)
         .set({ gold: sql`${schema.players.gold} - ${QUEST_REROLL_COST}` })
         .where(and(eq(schema.players.id, authPlayer.id), sql`${schema.players.gold} >= ${QUEST_REROLL_COST}`))
         .returning();
       if (!deducted) throw new AppError('QUEST_REROLL_INSUFFICIENT_GOLD', '金币不足，任务没有发生变化。');
 
-      const unlockedSet = new Set<string>(['b_001', ...playerBiomes.filter((pb: any) => pb.isUnlocked).map((pb: any) => pb.biomeId)]);
-      const usedTemplates = new Set<string>();
-      for (const quest of current.sort((a: any, b: any) => a.slot - b.slot)) {
-        if (quest.status === 'claimed' || quest.status === 'completed') {
-          if (quest.templateId) usedTemplates.add(quest.templateId);
-          continue;
-        }
-        const choices = templates.filter((template: any) => !usedTemplates.has(template.id));
-        const template = choices[Math.floor(Math.random() * choices.length)] ?? templates.find((item: any) => !usedTemplates.has(item.id));
-        if (!template) throw new AppError('QUEST_REROLL_UNAVAILABLE', '可用任务模板不足，无法重随。');
-        usedTemplates.add(template.id);
+      for (const { questId, template } of replacements) {
         await tx.update(schema.playerQuests).set({
           templateId: template.id,
           ...questFromTemplate(template, unlockedSet),
@@ -122,7 +123,7 @@ export async function registerProgressionRoutes(app: FastifyInstance) {
           status: 'in_progress',
           completedAt: null,
           claimedAt: null,
-        }).where(eq(schema.playerQuests.id, quest.id));
+        }).where(eq(schema.playerQuests.id, questId));
       }
 
       const rows = await tx.select().from(schema.playerQuests).where(eq(schema.playerQuests.playerId, authPlayer.id));
@@ -280,10 +281,49 @@ export async function registerProgressionRoutes(app: FastifyInstance) {
     return buildMasteryState(player.id);
   });
 
+  app.post('/api/mastery/:targetId/purchases', async (req, reply) => {
+    const player = await requireAuth(req, reply);
+    const targetId = z.string().min(1).max(64).parse((req.params as any).targetId);
+    const body = z.object({
+      requestId: z.string().uuid(), fishId: z.string().min(1).max(64),
+      quantity: z.number().int().positive().safe(), unitPrice: z.number().int().positive().safe(),
+    }).parse(req.body);
+    const purchase = await withPlayerLock(player.id, async (tx) => {
+      const [receipt] = await tx.select().from(schema.masteryGoldPurchases).where(and(
+        eq(schema.masteryGoldPurchases.playerId, player.id), eq(schema.masteryGoldPurchases.requestId, body.requestId),
+      ));
+      if (receipt) {
+        if (receipt.targetId !== targetId || receipt.fishId !== body.fishId || receipt.quantity !== body.quantity || receipt.unitPrice !== body.unitPrice) {
+          throw new AppError('IDEMPOTENCY_CONFLICT', '这笔购买的参数已改变，请重新确认。', 409);
+        }
+        return { ...receipt.result, requestId: receipt.requestId, unitPrice: receipt.unitPrice, goldSpent: receipt.goldSpent, replayed: true };
+      }
+      const objective = await loadMasteryObjectiveTx(tx, player.id, { targetId });
+      const completedLevel = objective.biomeTargets.filter(target => target.rarity === objective.target.rarity &&
+        (objective.progressMap.get(target.id)?.completedLevel ?? 0) >= 1).length;
+      const unitPrice = masteryPurchaseUnitPrice(Number(objective.fish.sellPrice), completedLevel);
+      if (objective.target.fishId !== body.fishId || unitPrice !== body.unitPrice) {
+        throw new AppError('MASTERY_PRICE_CHANGED', '专精鱼种或购买单价已变化，请刷新后重新确认。', 409);
+      }
+      const goldSpent = body.quantity * unitPrice;
+      if (unitPrice <= 0 || !Number.isSafeInteger(goldSpent) || goldSpent <= 0) throw new AppError('MASTERY_PURCHASE_UNAVAILABLE', '该目标暂不支持金币补专精。');
+      if (body.quantity > objective.remainingQuantity) throw new AppError('MASTERY_QUANTITY_CHANGED', '数量超出当前专精剩余需求，请刷新后重试。', 409);
+      const [deducted] = await tx.update(schema.players).set({ gold: sql`${schema.players.gold} - ${goldSpent}` })
+        .where(and(eq(schema.players.id, player.id), sql`${schema.players.gold} >= ${goldSpent}`)).returning({ gold: schema.players.gold });
+      if (!deducted) throw new AppError('INSUFFICIENT_GOLD', '金币不足，未扣款。');
+      const result = await advanceMasteryTx(tx, player.id, objective, body.quantity);
+      await tx.insert(schema.masteryGoldPurchases).values({ playerId: player.id, requestId: body.requestId,
+        targetId, fishId: body.fishId, quantity: body.quantity, unitPrice, goldSpent, result });
+      return { ...result, requestId: body.requestId, unitPrice, goldSpent, replayed: false };
+    });
+    const [state, playerPublic] = await Promise.all([buildMasteryState(player.id), shortPlayer(player.id)]);
+    return { success: true, mastery: state, player: playerPublic, purchase, serverTime: state.serverTime };
+  });
+
   app.post('/api/mastery/:targetId/contribute', async (req, reply) => {
     const player = await requireAuth(req, reply);
     const targetId = String((req.params as any).targetId);
-    const qty = Math.max(1, Number((req.body as any)?.quantity ?? 1));
+    const qty = z.number().int().positive().safe().parse((req.body as any)?.quantity ?? 1);
     const res = await contributeMastery(player.id, targetId, qty);
     const state = await buildMasteryState(player.id);
     const biome = state.biomes.find((b) => b.biomeId === res.biomeId) ?? state.biomes[0];
@@ -304,7 +344,7 @@ export async function registerProgressionRoutes(app: FastifyInstance) {
     const player = await requireAuth(req, reply);
     const biomeId = String((req.params as any).biomeId);
     const rarity = String((req.params as any).rarity);
-    const quantity = Math.max(1, Number((req.body as any)?.quantity ?? 1));
+    const quantity = z.number().int().positive().safe().parse((req.body as any)?.quantity ?? 1);
     const targets = await db.select().from(schema.masteryTargets).where(and(eq(schema.masteryTargets.biomeId, biomeId), eq(schema.masteryTargets.rarity, rarity))).orderBy(asc(schema.masteryTargets.levelIndex));
     const progress = await db.select().from(schema.playerMasteryProgress).where(eq(schema.playerMasteryProgress.playerId, player.id));
     const map = new Map(progress.map((row) => [row.targetId, row]));
@@ -330,7 +370,7 @@ export async function registerProgressionRoutes(app: FastifyInstance) {
     const player = await requireAuth(req, reply);
     const biomeId = String((req.params as any).biomeId);
     const excluded = new Set<string>(Array.isArray((req.body as any)?.excludedRarities) ? (req.body as any).excludedRarities : []);
-    const targets = await db.select().from(schema.masteryTargets).where(eq(schema.masteryTargets.biomeId, biomeId)).orderBy(asc(schema.masteryTargets.levelIndex));
+    const targets = (await loadPlayerMasteryTargets(player.id)).filter(target => target.biomeId === biomeId);
     const progress = await db.select().from(schema.playerMasteryProgress).where(eq(schema.playerMasteryProgress.playerId, player.id));
     const map = new Map(progress.map((row) => [row.targetId, row]));
     let totalContributed = 0;
@@ -381,9 +421,11 @@ export async function registerProgressionRoutes(app: FastifyInstance) {
     if (!talent) throw new AppError('TALENT_NOT_FOUND', '天赋不存在。');
 
     await withPlayerLock(authPlayer.id, async (tx) => {
-      const [playerBiomes, playerTalents] = await Promise.all([
+      const [playerBiomes, playerTalents, allTargets, allProgress] = await Promise.all([
         tx.select().from(schema.playerBiomes).where(eq(schema.playerBiomes.playerId, authPlayer.id)),
         tx.select().from(schema.playerTalents).where(eq(schema.playerTalents.playerId, authPlayer.id)),
+        tx.select().from(schema.masteryTargets),
+        tx.select().from(schema.playerMasteryProgress).where(eq(schema.playerMasteryProgress.playerId, authPlayer.id)),
       ]);
       const rankMap = new Map<string, number>(playerTalents.map((t: any) => [String(t.talentId), Number(t.rank ?? 0)]));
       const rank: number = rankMap.get(talentId) ?? 0;
@@ -395,7 +437,20 @@ export async function registerProgressionRoutes(app: FastifyInstance) {
           throw new AppError('TALENT_PREREQUISITE_REQUIRED', '前置天赋等级不足。请先把前置天赋提升到相同等级。');
         }
       }
-      const earned = playerBiomes.reduce((s: number, pb: any) => s + Number(pb.masteryLevel ?? 0), 0);
+      const TALENT_RARITIES = ['common', 'uncommon', 'fine', 'rare', 'epic', 'legendary', 'mythic', 'exotic', 'arcane'];
+      const progMap = new Map<string, any>(allProgress.map((p: any) => [String(p.targetId), p]));
+      const completedByBiomeRarity = new Map<string, number>();
+      for (const t of allTargets as any[]) {
+        if ((progMap.get(String(t.id))?.completedLevel ?? 0) >= 1) {
+          const k = `${t.biomeId}:${t.rarity}`;
+          completedByBiomeRarity.set(k, (completedByBiomeRarity.get(k) ?? 0) + 1);
+        }
+      }
+      const liveLevelByBiome = new Map<string, number>();
+      for (const bId of new Set((allTargets as any[]).map((t: any) => String(t.biomeId)))) {
+        liveLevelByBiome.set(bId, Math.min(...TALENT_RARITIES.map((r) => completedByBiomeRarity.get(`${bId}:${r}`) ?? 0)));
+      }
+      const earned = playerBiomes.reduce((s: number, pb: any) => s + (pb.isUnlocked ? (liveLevelByBiome.get(pb.biomeId) ?? 0) : 0), 0) + (liveLevelByBiome.get('b_001') ?? 0);
       const spent = playerTalents.reduce((s: number, pt: any) => s + upgradeCostFor(Number(pt.rank ?? 0)), 0);
       const available = Math.max(0, earned - spent);
       const stepCost = Math.max(1, upgradeCostFor(rank + 1) - upgradeCostFor(rank));
@@ -464,6 +519,7 @@ function questFromTemplate(t: typeof schema.questTemplates.$inferSelect, unlocke
       b_001: '月落溪谷', b_002: '雾语湿地', b_003: '镜潮海岸', b_004: '雷痕峡湾', b_005: '星根洞窟',
       b_006: '霞栖湖原', b_007: '云汐悬湖', b_008: '赤砂涌泉', b_009: '极昼冰湾', b_010: '沉钟古港',
       b_011: '翡翠洪林', b_012: '熔潮环礁', b_013: '天穹鲸海', b_014: '时镜回流', b_015: '星渊圣海',
+      b_016: '永烬炉海', b_017: '回环岁海',
     };
     biomeName = names[t.biomeId] ?? t.biomeId;
   }
@@ -748,20 +804,7 @@ async function achievementValue(playerId: string, achievementId: string, player:
 }
 
 async function buildTitles(playerId: string) {
-  const [defs, progress] = await Promise.all([
-    db.select().from(schema.achievementDefinitions),
-    db.select().from(schema.playerAchievements).where(eq(schema.playerAchievements.playerId, playerId)),
-  ]);
-  const claimed = new Set(progress.filter((p) => p.status === 'claimed').map((p) => p.achievementId));
-  const titleIds = defs.filter((d) => d.titleId && claimed.has(d.id)).map((d) => d.titleId!);
-  const titles = await db.select().from(schema.titles);
-  const titleMap = new Map(titles.map((t) => [t.id, t]));
-  return {
-    titles: titleIds.map((id) => {
-      const t = titleMap.get(id);
-      return t ? { id: t.id, name: t.name, description: t.description, imagePath: t.imagePath, isUnlocked: true, isEquipped: false } : null;
-    }).filter(Boolean),
-  };
+  return playerTitles(playerId);
 }
 
 async function shortPlayer(playerId: string) {
@@ -773,7 +816,7 @@ async function buildMasteryState(playerId: string) {
   const [biomes, playerBiomes, targets, progress, inventory, fishDefs, playerTalents] = await Promise.all([
     db.select().from(schema.biomes).orderBy(schema.biomes.orderIndex),
     db.select().from(schema.playerBiomes).where(eq(schema.playerBiomes.playerId, playerId)),
-    db.select().from(schema.masteryTargets),
+    loadPlayerMasteryTargets(playerId),
     db.select().from(schema.playerMasteryProgress).where(eq(schema.playerMasteryProgress.playerId, playerId)),
     db.select().from(schema.playerInventoryFish).where(eq(schema.playerInventoryFish.playerId, playerId)),
     db.select().from(schema.fish),
@@ -818,15 +861,18 @@ async function buildMasteryState(playerId: string) {
       const requiredQuantity = activeTarget && !isWaiting ? Number(activeTarget.requiredQuantity) : 0;
       const contributedQuantity = activeTarget && !isWaiting ? Math.min(requiredQuantity, Math.max(0, Number(rec?.contributedQuantity ?? 0))) : 0;
       const completedTargets = rarityTargets.filter((item) => (progMap.get(item.id)?.completedLevel ?? 0) >= 1);
-      const xpBonusBasisPoints = completedTargets.reduce((sum, item) => sum + Number(item.xpBonusBasisPointsPerLevel ?? 250), 0);
-      const directGoldBonusBasisPoints = completedTargets.reduce((sum, item) => sum + Number(item.directGoldBonusBasisPointsPerLevel ?? 250), 0);
+      const xpBonusBasisPoints = completedTargets.reduce((sum, item) => sum + Number(item.xpBonusBasisPointsPerLevel ?? masteryRewardBasisPoints(item.rarity)), 0);
+      const directGoldBonusBasisPoints = completedTargets.reduce((sum, item) => sum + Number(item.directGoldBonusBasisPointsPerLevel ?? masteryRewardBasisPoints(item.rarity)), 0);
       rarities.push({
         rarity,
         rarityName: rarityNameOf(rarity),
         completedLevel,
+        targetId: activeTarget && !isWaiting ? activeTarget.id : null,
         targetLevel: isMaxed || isWaiting ? null : completedLevel + 1,
         isWaiting,
-        fish: fish ? { id: fish.id, name: fish.name, imagePath: fish.imagePath } : null,
+        isMaxed,
+        fish: fish ? { id: fish.id, name: fish.name, imagePath: fish.imagePath, sellPrice: fish.sellPrice } : null,
+        purchaseUnitPrice: fish ? masteryPurchaseUnitPrice(Number(fish.sellPrice), completedLevel) : null,
         requiredQuantity,
         contributedQuantity,
         remainingQuantity: isMaxed || isWaiting ? 0 : Math.max(0, requiredQuantity - contributedQuantity),
@@ -861,15 +907,31 @@ async function buildMasteryState(playerId: string) {
 }
 
 async function buildTalentsState(playerId: string) {
-  const [talents, playerTalents, playerBiomes, playerRows] = await Promise.all([
+  const [talents, playerTalents, playerBiomes, playerRows, allTargets, allProgress] = await Promise.all([
     db.select().from(schema.talents).orderBy(schema.talents.orderIndex),
     db.select().from(schema.playerTalents).where(eq(schema.playerTalents.playerId, playerId)),
     db.select().from(schema.playerBiomes).where(eq(schema.playerBiomes.playerId, playerId)),
     db.select().from(schema.players).where(eq(schema.players.id, playerId)),
+    db.select().from(schema.masteryTargets),
+    db.select().from(schema.playerMasteryProgress).where(eq(schema.playerMasteryProgress.playerId, playerId)),
   ]);
   const player = playerRows[0];
   const rankMap = new Map(playerTalents.map((t) => [t.talentId, Number(t.rank ?? 0)]));
-  const earned = playerBiomes.reduce((sum, pb) => sum + Number(pb.masteryLevel ?? 0), 0);
+  // 实时按完成进度计算地图专精等级（与专精页一致），避免依赖可能滞后的 masteryLevel 字段
+  const TALENT_RARITIES = ['common', 'uncommon', 'fine', 'rare', 'epic', 'legendary', 'mythic', 'exotic', 'arcane'];
+  const progMap = new Map(allProgress.map((p) => [p.targetId, p]));
+  const completedByBiomeRarity = new Map<string, number>();
+  for (const t of allTargets) {
+    if ((progMap.get(t.id)?.completedLevel ?? 0) >= 1) {
+      const k = `${t.biomeId}:${t.rarity}`;
+      completedByBiomeRarity.set(k, (completedByBiomeRarity.get(k) ?? 0) + 1);
+    }
+  }
+  const liveLevelByBiome = new Map<string, number>();
+  for (const bId of new Set(allTargets.map((t) => t.biomeId))) {
+    liveLevelByBiome.set(bId, Math.min(...TALENT_RARITIES.map((r) => completedByBiomeRarity.get(`${bId}:${r}`) ?? 0)));
+  }
+  const earned = playerBiomes.reduce((sum, pb) => sum + (pb.isUnlocked ? (liveLevelByBiome.get(pb.biomeId) ?? 0) : 0), 0) + (liveLevelByBiome.get('b_001') ?? 0);
   const spent = playerTalents.reduce((sum, pt) => sum + upgradeCostFor(Number(pt.rank ?? 0)), 0);
   const available = Math.max(0, earned - spent);
   const totalRanks = playerTalents.reduce((sum, pt) => sum + Number(pt.rank ?? 0), 0);
@@ -909,142 +971,21 @@ async function buildTalentsState(playerId: string) {
 }
 
 async function contributeMastery(playerId: string, targetId: string, qty: number) {
-  const [targetRows, fishRows] = await Promise.all([
-    db.select().from(schema.masteryTargets).where(eq(schema.masteryTargets.id, targetId)),
-    db.select().from(schema.fish),
-  ]);
-  const target = targetRows[0];
-  if (!target) throw new AppError('TARGET_NOT_FOUND', '专精目标不存在。');
-
-  const outcome = await withPlayerLock(playerId, async (tx) => {
-    const [invRows, rec, biomeTargets, biomeProgress, playerBiomeRows] = await Promise.all([
-      tx.select().from(schema.playerInventoryFish).where(and(
-        eq(schema.playerInventoryFish.playerId, playerId),
-        eq(schema.playerInventoryFish.fishId, target.fishId),
-      )),
-      tx.select().from(schema.playerMasteryProgress).where(and(
-        eq(schema.playerMasteryProgress.playerId, playerId),
-        eq(schema.playerMasteryProgress.targetId, targetId),
-      )),
-      tx.select().from(schema.masteryTargets).where(eq(schema.masteryTargets.biomeId, target.biomeId)),
-      tx.select().from(schema.playerMasteryProgress).where(eq(schema.playerMasteryProgress.playerId, playerId)),
-      tx.select().from(schema.playerBiomes).where(and(
-        eq(schema.playerBiomes.playerId, playerId),
-        eq(schema.playerBiomes.biomeId, target.biomeId),
-      )),
-    ]);
-
-    const MASTERY_RARITIES = ['common', 'uncommon', 'fine', 'rare', 'epic', 'legendary', 'mythic', 'exotic', 'arcane'] as const;
-    const bpMap = new Map(biomeProgress.map((p: any) => [p.targetId, p]));
-    const completedByRarity = (overrideTargetId?: string, overrideCompleted?: number) => {
-      const counts = new Map<string, number>();
-      for (const r of MASTERY_RARITIES) counts.set(r, 0);
-      for (const bt of biomeTargets) {
-        const lv = bt.id === overrideTargetId
-          ? Number(overrideCompleted ?? 0)
-          : Number((bpMap.get(bt.id) as any)?.completedLevel ?? 0);
-        if (lv >= 1) counts.set(bt.rarity, (counts.get(bt.rarity) ?? 0) + 1);
-      }
-      return counts;
-    };
-
-    const beforeCounts = completedByRarity();
-    const prevBiomeLevel = Math.min(...MASTERY_RARITIES.map((r) => beforeCounts.get(r) ?? 0));
-    const currentRarityLevel = beforeCounts.get(target.rarity) ?? 0;
-    if ((rec[0]?.completedLevel ?? 0) >= 1) {
-      throw new AppError('TARGET_COMPLETED', '该专精目标已完成。');
-    }
-    if (currentRarityLevel >= prevBiomeLevel + 3) {
-      throw new AppError('MASTERY_WAITING', `该稀有度已领先当前地图最低等级（Lv ${prevBiomeLevel}）3 级，请先推进其他稀有度。`);
-    }
-
-    const inv = invRows[0];
+  const result = await withPlayerLock(playerId, async (tx) => {
+    const objective = await loadMasteryObjectiveTx(tx, playerId, { targetId });
+    const [inv] = await tx.select().from(schema.playerInventoryFish).where(and(
+      eq(schema.playerInventoryFish.playerId, playerId), eq(schema.playerInventoryFish.fishId, objective.target.fishId),
+    ));
     if (inv?.isLocked) throw new AppError('FISH_LOCKED', '该鱼种已锁定。');
-    const currentContributed = Number(rec[0]?.contributedQuantity ?? 0);
-    const required = Number(target.requiredQuantity);
-    const canAdd = Math.min(qty, inv?.quantity ?? 0, Math.max(0, required - currentContributed));
-    if (canAdd <= 0) throw new AppError('INVENTORY_QUANTITY_INSUFFICIENT', '鱼获数量不足。');
-
+    const quantity = Math.min(qty, Number(inv?.quantity ?? 0), objective.remainingQuantity);
+    if (quantity <= 0) throw new AppError('INVENTORY_QUANTITY_INSUFFICIENT', '鱼获数量不足。');
     const deducted = await tx.update(schema.playerInventoryFish)
-      .set({ quantity: sql`${schema.playerInventoryFish.quantity} - ${canAdd}` })
-      .where(and(
-        eq(schema.playerInventoryFish.playerId, playerId),
-        eq(schema.playerInventoryFish.fishId, target.fishId),
-        sql`${schema.playerInventoryFish.quantity} >= ${canAdd}`,
-      ))
-      .returning();
+      .set({ quantity: sql`${schema.playerInventoryFish.quantity} - ${quantity}` })
+      .where(and(eq(schema.playerInventoryFish.playerId, playerId), eq(schema.playerInventoryFish.fishId, objective.target.fishId),
+        sql`${schema.playerInventoryFish.quantity} >= ${quantity}`)).returning();
     if (!deducted.length) throw new AppError('INVENTORY_QUANTITY_INSUFFICIENT', '鱼获数量不足。');
-
-    const newTotal = currentContributed + canAdd;
-    const completedLevel = newTotal >= required ? 1 : 0;
-    const rarityCompleted = completedLevel >= 1;
-    await tx.insert(schema.playerMasteryProgress)
-      .values({ playerId, targetId: target.id, contributedQuantity: newTotal, completedLevel })
-      .onConflictDoUpdate({
-        target: [schema.playerMasteryProgress.playerId, schema.playerMasteryProgress.targetId],
-        set: { contributedQuantity: newTotal, completedLevel },
-      });
-
-    let biomeLevelsGained = 0;
-    if (rarityCompleted) {
-      const afterCounts = completedByRarity(target.id, completedLevel);
-      const newBiomeLevel = Math.min(...MASTERY_RARITIES.map((r) => afterCounts.get(r) ?? 0));
-      biomeLevelsGained = Math.max(0, newBiomeLevel - prevBiomeLevel);
-      let totalXpBp = 0;
-      let totalGoldBp = 0;
-      for (const bt of biomeTargets) {
-        const lv = bt.id === target.id ? completedLevel : Number((bpMap.get(bt.id) as any)?.completedLevel ?? 0);
-        if (lv >= 1) {
-          totalXpBp += Number(bt.xpBonusBasisPointsPerLevel ?? 250);
-          totalGoldBp += Number(bt.directGoldBonusBasisPointsPerLevel ?? 250);
-        }
-      }
-      const playerBiome = playerBiomeRows[0];
-      await tx.insert(schema.playerBiomes).values({
-        playerId,
-        biomeId: target.biomeId,
-        isUnlocked: playerBiome?.isUnlocked ?? (target.biomeId === 'b_001'),
-        masteryLevel: newBiomeLevel,
-        xpBonusBasisPoints: totalXpBp,
-        directGoldBonusBasisPoints: totalGoldBp,
-      }).onConflictDoUpdate({
-        target: [schema.playerBiomes.playerId, schema.playerBiomes.biomeId],
-        set: {
-          masteryLevel: newBiomeLevel,
-          xpBonusBasisPoints: totalXpBp,
-          directGoldBonusBasisPoints: totalGoldBp,
-        },
-      });
-
-      // Sync active fishing run snapshot immediately so map mastery takes effect without restarting
-      const runningRuns = await tx.select().from(schema.fishingRuns).where(and(
-        eq(schema.fishingRuns.playerId, playerId),
-        eq(schema.fishingRuns.status, 'running'),
-        eq(schema.fishingRuns.biomeId, target.biomeId),
-      ));
-      for (const run of runningRuns) {
-        const snap: any = { ...(run.snapshot ?? {}) };
-        snap.effects = {
-          ...(snap.effects ?? {}),
-          mapMasteryLevel: newBiomeLevel,
-          mapXpBonusBasisPoints: totalXpBp,
-          mapDirectGoldBonusBasisPoints: totalGoldBp,
-        };
-        await tx.update(schema.fishingRuns).set({ snapshot: snap }).where(eq(schema.fishingRuns.id, run.id));
-      }
-    }
-    return { canAdd, rarityCompleted, biomeLevelsGained };
+    await takeFishTitanValuesAfterDebitTx(tx, playerId, objective.target.fishId, quantity);
+    return advanceMasteryTx(tx, playerId, objective, quantity);
   });
-
-  return {
-    success: true,
-    biomeId: target.biomeId,
-    rarity: target.rarity,
-    fishId: target.fishId,
-    fishName: fishRows.find((fish) => fish.id === target.fishId)?.name ?? target.fishId,
-    contributed: outcome.canAdd,
-    rarityCompleted: outcome.rarityCompleted,
-    biomeLevelsGained: outcome.biomeLevelsGained,
-    serverTime: new Date().toISOString(),
-  };
+  return { success: true, ...result, serverTime: new Date().toISOString() };
 }

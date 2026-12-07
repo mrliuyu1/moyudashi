@@ -1,6 +1,7 @@
 import { eq, sql } from 'drizzle-orm';
 import { db } from '../db/client.js';
 import * as schema from '../db/schema.js';
+import { leaderboardExcludedCond } from './leaderboardExclusion.js';
 
 // 人机账号的邮箱域，人机玩家 / 人机公会都通过它们来识别
 export const BOT_EMAIL_DOMAIN = '@bot.reelax.local';
@@ -40,11 +41,12 @@ export async function loadBotsHidden(force = false): Promise<boolean> {
   return inflight;
 }
 
-/** 玩家榜单 / 列表用的过滤条件：排除系统账号，人机关闭后同时排除人机账号 */
+/** 玩家榜单 / 列表用的过滤条件：排除系统账号与榜单排除名单，人机关闭后同时排除人机账号 */
 export function playersVisibleCond() {
-  return botsHidden
+  const base = botsHidden
     ? sql`NOT EXISTS (SELECT 1 FROM accounts a WHERE a.id = ${schema.players.accountId} AND (a.email LIKE ${'%' + SYSTEM_EMAIL_DOMAIN} OR a.email LIKE ${'%' + BOT_EMAIL_DOMAIN}))`
     : sql`NOT EXISTS (SELECT 1 FROM accounts a WHERE a.id = ${schema.players.accountId} AND a.email LIKE ${'%' + SYSTEM_EMAIL_DOMAIN})`;
+  return sql`${base} AND ${leaderboardExcludedCond()}`;
 }
 
 /** 全屏播报 / 稀有渔获公告用的过滤条件：人机关闭后不再展示人机产生的播报 */
@@ -65,7 +67,7 @@ let botPlayerIdCache: { ids: Set<string>; at: number } | null = null;
 let botGuildIdCache: { ids: Set<string>; at: number } | null = null;
 
 export async function hiddenBotPlayerIds(): Promise<Set<string>> {
-  if (!botsHidden) return new Set();
+  if (!await loadBotsHidden()) return new Set();
   if (botPlayerIdCache && Date.now() - botPlayerIdCache.at < ID_CACHE_TTL_MS) return botPlayerIdCache.ids;
   const rows = await db.select({ id: schema.players.id })
     .from(schema.players)
@@ -77,7 +79,7 @@ export async function hiddenBotPlayerIds(): Promise<Set<string>> {
 }
 
 export async function hiddenBotGuildIds(): Promise<Set<string>> {
-  if (!botsHidden) return new Set();
+  if (!await loadBotsHidden()) return new Set();
   if (botGuildIdCache && Date.now() - botGuildIdCache.at < ID_CACHE_TTL_MS) return botGuildIdCache.ids;
   const rows = await db.select({ id: schema.guilds.id })
     .from(schema.guilds)

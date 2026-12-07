@@ -1,0 +1,11 @@
+node_modules
+.git
+.workbuddy
+.env
+web/recovered
+web/src
+web/node_modules
+server/node_modules
+server/src
+scripts
+*.log

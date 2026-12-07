@@ -4,11 +4,22 @@ import { db } from '../db/client.js';
 import * as schema from '../db/schema.js';
 import { eq, and, sql, desc, asc } from 'drizzle-orm';
 import { AppError } from '../util/errors.js';
+import { loadConvenienceLighthouse } from '../services/convenienceLighthouse.js';
 import { sendMail } from '../services/mail.js';
 import { loadQqWhitelist, saveQqWhitelist } from '../services/qqWhitelist.js';
+import { loadWeeklyMasteryLimits, saveWeeklyMasteryLimits } from '../services/weeklyShopLimits.js';
+import {
+  WEEKLY_MASTERY_RARITIES,
+  WEEKLY_MASTERY_DEFAULT_LIMITS,
+  WEEKLY_MASTERY_META,
+  WEEKLY_MASTERY_LIMIT_MIN,
+  WEEKLY_MASTERY_LIMIT_MAX,
+} from '../config/weeklyShop.js';
 import { getBotSystemStatus, runBotBootstrapAndTick, setBotFeatureActive, setBotSimulationEnabled } from '../services/botSimulation.js';
+import { assignWeeklyTournamentGroupTx, currentWeeklyCycleSequence } from '../services/tournamentScoring.js';
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import argon2 from 'argon2';
+import { registerAdminExperienceEventRoutes } from './adminExperienceEvents.js';
 
 // Admin auth: HMAC-signed, expiring session cookie. Set credentials in .env.
 const ADMIN_COOKIE = 'arcane-reelax-admin';
@@ -65,6 +76,7 @@ function loginAttemptKey(req: any, username: string) {
 }
 
 export async function registerAdminRoutes(app: FastifyInstance) {
+  await registerAdminExperienceEventRoutes(app, requireAdmin, ADMIN_USERNAME);
   app.post('/api/admin/login', async (req, reply) => {
     const body = z.object({ username: z.string().max(64), password: z.string().max(256) }).parse(req.body as any);
     if (!ADMIN_PASSWORD) {
@@ -205,7 +217,7 @@ export async function registerAdminRoutes(app: FastifyInstance) {
       chestId: z.string().optional().nullable().default(null),
       chestQuantity: z.number().int().min(0).max(10000).optional().default(0),
       itemId: z.string().optional().nullable().default(null),
-      itemQuantity: z.number().int().min(0).max(100000).optional().default(0),
+      itemQuantity: z.number().int().min(0).max(2000000000).optional().default(0),
     }).parse(req.body as any);
     const p = (await db.select().from(schema.players).where(eq(schema.players.id, playerId)))[0];
     if (!p) throw new AppError('PLAYER_NOT_FOUND', '玩家不存在。');
@@ -217,7 +229,18 @@ export async function registerAdminRoutes(app: FastifyInstance) {
           set: { quantity: sql`${schema.playerChests.quantity} + ${body.chestQuantity}` },
         });
     }
-    if (body.itemId && body.itemQuantity > 0) {
+    if (body.itemId === 'weekly_points' && body.itemQuantity > 0) {
+      // 周赛积分：写入积分事件（商店「累计获得」为事件积分总和），分组沿用周赛分组逻辑
+      const cycleSequence = currentWeeklyCycleSequence();
+      const groupRow = await assignWeeklyTournamentGroupTx(db, cycleSequence, playerId);
+      await db.insert(schema.weeklyTournamentCatchEvents).values({
+        cycleSequence,
+        groupPublicId: groupRow.groupPublicId,
+        playerId,
+        fishId: 'admin_grant',
+        points: body.itemQuantity,
+      });
+    } else if (body.itemId && body.itemQuantity > 0) {
       const key = `player-items:${playerId}`;
       const row = (await db.select().from(schema.globalSettings).where(eq(schema.globalSettings.key, key)))[0];
       const counts = row?.value && typeof row.value === 'object' ? { ...(row.value as Record<string, number>) } : {};
@@ -661,6 +684,46 @@ export async function registerAdminRoutes(app: FastifyInstance) {
     return { guilds: guilds.map((g) => ({ ...g, memberCount: memberMap.get(g.id) ?? 0 })), boats };
   });
 
+  // ============ 周赛商店 · 专精兑换上限 ============
+  app.get('/api/admin/weekly-shop/mastery-limits', async (req, reply) => {
+    await requireAdmin(req, reply);
+    const state = await loadWeeklyMasteryLimits();
+    return {
+      limits: state.limits,
+      defaults: WEEKLY_MASTERY_DEFAULT_LIMITS,
+      meta: WEEKLY_MASTERY_META,
+      rarities: WEEKLY_MASTERY_RARITIES,
+      min: WEEKLY_MASTERY_LIMIT_MIN,
+      max: WEEKLY_MASTERY_LIMIT_MAX,
+      updatedAt: state.updatedAt,
+    };
+  });
+
+  app.put('/api/admin/weekly-shop/mastery-limits', async (req, reply) => {
+    await requireAdmin(req, reply);
+    const body = z.object({ limits: z.record(z.string(), z.union([z.number(), z.string()])) }).parse(req.body as any);
+    for (const [rarity, raw] of Object.entries(body.limits)) {
+      if (!WEEKLY_MASTERY_RARITIES.includes(rarity as any)) {
+        throw new AppError('INVALID_RARITY', `未知的稀有度：${rarity}`);
+      }
+      const num = Number(raw);
+      if (!Number.isFinite(num) || Math.round(num) < WEEKLY_MASTERY_LIMIT_MIN || Math.round(num) > WEEKLY_MASTERY_LIMIT_MAX) {
+        throw new AppError('INVALID_LIMIT', `${rarity} 的每周上限必须是 ${WEEKLY_MASTERY_LIMIT_MIN}–${WEEKLY_MASTERY_LIMIT_MAX} 之间的整数。`);
+      }
+    }
+    const state = await saveWeeklyMasteryLimits(body.limits);
+    await audit(ADMIN_USERNAME, 'weekly-shop.mastery-limits.update', 'setting', 'weekly-shop.mastery-limits', state.limits);
+    return {
+      limits: state.limits,
+      defaults: WEEKLY_MASTERY_DEFAULT_LIMITS,
+      meta: WEEKLY_MASTERY_META,
+      rarities: WEEKLY_MASTERY_RARITIES,
+      min: WEEKLY_MASTERY_LIMIT_MIN,
+      max: WEEKLY_MASTERY_LIMIT_MAX,
+      updatedAt: state.updatedAt,
+    };
+  });
+
   // ============ AI bots & bot guilds ============
   app.get('/api/admin/bots/overview', async (req, reply) => {
     await requireAdmin(req, reply);
@@ -894,6 +957,7 @@ export async function registerAdminRoutes(app: FastifyInstance) {
     };
     await db.insert(schema.globalSettings).values({ key, value: nextState })
       .onConflictDoUpdate({ target: schema.globalSettings.key, set: { value: nextState, updatedAt: new Date() } });
+    await loadConvenienceLighthouse();
     await audit(ADMIN_USERNAME, 'lighthouse.light', 'lighthouse', key, { minutes, litUntil: nextState.litUntil });
     return { success: true, litUntil: nextState.litUntil };
   });

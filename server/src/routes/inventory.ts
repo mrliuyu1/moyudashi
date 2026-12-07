@@ -11,6 +11,12 @@ import { ARCANE_CHEST_HARD_PITY, RARITY_ORDER } from '../constants.js';
 import { randomUUID } from 'node:crypto';
 import { gearSellValue, gearStatsAtLevel, gearUpgradeCost, qualityStarsFor, rollGearStats } from '../services/gearGeneration.js';
 import { reincarnationTalentEffects } from '../services/reincarnationTalents.js';
+import { withPlayerLock } from '../services/playerLock.js';
+import { loadPlayerMasteryTargets } from '../services/personalMastery.js';
+import { takeFishTitanValuesAfterDebitTx } from '../services/fishTitanValues.js';
+import { fishTitanValueSummary, hasFishTitanValue, publicFishTitanValues } from '../config/fishTitanValue.js';
+import { addArcaneGuideCharges } from '../services/arcaneGuide.js';
+import { BOSS_COLLECTIONS } from '../config/worldBossCollections.js';
 import {
   MAGIC_STONE_ASCEND_MIN_LB,
   MAGIC_STONE_ASCEND_RULES,
@@ -66,10 +72,8 @@ export async function registerInventoryRoutes(app: FastifyInstance) {
         continue;
       }
       if (!inventory || inventory.quantity < quantity) throw new AppError('INSUFFICIENT_FISH', `${fish.name}数量不足。`);
-      const gold = Math.round(fish.sellPrice * quantity * npcFishPriceMult);
-      goldEarned += gold;
       soldQuantity += quantity;
-      soldItems.push({ fishId, name: fish.name, quantity, gold });
+      soldItems.push({ fishId, name: fish.name, quantity, gold: 0 });
     }
 
     if (soldItems.length === 0) {
@@ -79,11 +83,19 @@ export async function registerInventoryRoutes(app: FastifyInstance) {
       throw new AppError('INSUFFICIENT_FISH', '没有可出售的鱼获。');
     }
 
-    await db.transaction(async (tx) => {
-      for (const item of soldItems) {
-        await tx.update(schema.playerInventoryFish)
-          .set({ quantity: sql`GREATEST(0, ${schema.playerInventoryFish.quantity} - ${item.quantity})` })
-          .where(and(eq(schema.playerInventoryFish.playerId, player.id), eq(schema.playerInventoryFish.fishId, item.fishId)));
+    await withPlayerLock(player.id, async (tx) => {
+      for (const item of [...soldItems].sort((a, b) => a.fishId.localeCompare(b.fishId))) {
+        const [deducted] = await tx.update(schema.playerInventoryFish)
+          .set({ quantity: sql`${schema.playerInventoryFish.quantity} - ${item.quantity}` })
+          .where(and(eq(schema.playerInventoryFish.playerId, player.id), eq(schema.playerInventoryFish.fishId, item.fishId),
+            eq(schema.playerInventoryFish.isLocked, false), sql`${schema.playerInventoryFish.quantity} >= ${item.quantity}`)).returning();
+        if (!deducted) throw new AppError('INVENTORY_CHANGED', '鱼获数量或锁定状态已变化，请刷新后重试。', 409);
+        const values = await takeFishTitanValuesAfterDebitTx(tx, player.id, item.fishId, item.quantity);
+        const fish = fishDefMap.get(item.fishId)!;
+        item.gold = hasFishTitanValue(fish.rarity)
+          ? fishTitanValueSummary(values, item.quantity, fish.sellPrice, npcFishPriceMult).totalSellValue
+          : Math.round(fish.sellPrice * item.quantity * npcFishPriceMult);
+        goldEarned += item.gold;
       }
       await tx.update(schema.players)
         .set({
@@ -362,27 +374,67 @@ export async function registerInventoryRoutes(app: FastifyInstance) {
     const itemId = String((req.params as any).itemId);
     const item = INVENTORY_ITEMS.find((entry) => entry.itemId === itemId);
     if (!item) throw new AppError('ITEM_NOT_FOUND', '道具不存在。');
+    if (!item.openReward && !(item as any).effect) throw new AppError('ITEM_NOT_OPENABLE', '该道具无法使用。');
+    const body = z.object({ quantity: z.number().int().min(1).max(100).default(1) }).parse(req.body ?? {});
+    const quantity = body.quantity;
     const counts = await loadItemCounts(player.id);
-    if ((counts[itemId] ?? 0) < 1) throw new AppError('INSUFFICIENT_ITEMS', '道具数量不足。');
-    if (!item.openReward) throw new AppError('ITEM_NOT_OPENABLE', '该道具无法开启。');
-    counts[itemId] -= 1;
-    await saveItemCounts(player.id, counts);
-    await db.update(schema.players).set({
-      relics: sql`${schema.players.relics} + ${item.openReward.relics ?? 0}`,
-      fragments: sql`${schema.players.fragments} + ${item.openReward.fragments ?? 0}`,
-    }).where(eq(schema.players.id, player.id));
+    const owned = Number(counts[itemId] ?? 0);
+    if (owned < quantity) throw new AppError('INSUFFICIENT_ITEMS', '道具数量不足。');
+
+    counts[itemId] = owned - quantity;
+    const effect = (item as any).effect ?? null;
+    let rewards = { relics: 0, fragments: 0 };
+    let message: string | undefined;
+    let detail: string | undefined;
+
+    if (effect?.kind === 'next_cast_arcane') {
+      await saveItemCounts(player.id, counts);
+      const total = await addArcaneGuideCharges(player.id, quantity * Number(effect.chargesPerUse ?? 1));
+      message = '奥秘指引已生效';
+      detail = `接下来 ${total} 杆抛竿必定钓上奥秘品质鱼获（切换地图时若该地图无奥秘鱼，效果会保留）。`;
+    } else {
+      rewards = {
+        relics: (item.openReward?.relics ?? 0) * quantity,
+        fragments: (item.openReward?.fragments ?? 0) * quantity,
+      };
+      await saveItemCounts(player.id, counts);
+      await db.update(schema.players).set({
+        relics: sql`${schema.players.relics} + ${rewards.relics}`,
+        fragments: sql`${schema.players.fragments} + ${rewards.fragments}`,
+      }).where(eq(schema.players.id, player.id));
+    }
+
     const rows = await playerRow(player.id);
+    const updatedItem = { ...item, sellerFeeBasisPoints: item.marketSellerFeeBasisPoints, quantity: counts[itemId] ?? 0 };
     return {
+      item: updatedItem,
       items: INVENTORY_ITEMS.map((entry) => ({ ...entry, sellerFeeBasisPoints: entry.marketSellerFeeBasisPoints, quantity: counts[entry.itemId] ?? 0 })),
+      quantityOpened: quantity,
+      rewards,
+      message,
+      detail,
       balances: { relics: rows.relics, fragments: rows.fragments },
-      reward: item.openReward,
       serverTime: new Date().toISOString(),
     };
   });
 
   app.get('/api/inventory/fish/:fishId/titan-values', async (req, reply) => {
-    await requireAuth(req, reply);
-    return { values: [], nextCursor: null, serverTime: new Date().toISOString() };
+    const player = await requireAuth(req, reply);
+    const fishId = String((req.params as any).fishId);
+    const query = z.object({ limit: z.coerce.number().int().min(1).max(100).default(50), cursor: z.string().optional() }).parse(req.query);
+    const [inventory, definitions, settings] = await Promise.all([
+      db.select().from(schema.playerInventoryFish).where(and(eq(schema.playerInventoryFish.playerId, player.id), eq(schema.playerInventoryFish.fishId, fishId))),
+      db.select().from(schema.fish).where(eq(schema.fish.id, fishId)),
+      db.select().from(schema.globalSettings).where(eq(schema.globalSettings.key, `reincarnation:${player.id}`)),
+    ]);
+    const effects = reincarnationTalentEffects(((settings[0]?.value as any)?.ranks) ?? { origin: 1 });
+    const multiplier = 1 + Math.max(0, Number(effects.npc_fish_price ?? 0)) / 100;
+    const row = inventory[0], definition = definitions[0];
+    const values = row && definition && hasFishTitanValue(definition.rarity)
+      ? publicFishTitanValues(row.titanValues, row.quantity, definition.sellPrice, multiplier) : [];
+    const offset = parseOffsetCursor(query.cursor);
+    const page = finalizePage(values.slice(offset, offset + query.limit + 1), offset, query.limit);
+    return { values: page.items, nextCursor: page.nextCursor, serverTime: new Date().toISOString() };
   });
 
   app.get('/api/inventory/chests', async (req, reply) => {
@@ -409,7 +461,15 @@ export async function registerInventoryRoutes(app: FastifyInstance) {
       await tx.update(schema.gearItems).set({ upgradeLevel: gear.upgradeLevel + 1, updatedAt: new Date() }).where(eq(schema.gearItems.id, gear.id));
     });
     const updated = (await db.select().from(schema.gearItems).where(eq(schema.gearItems.id, gear.id)))[0];
-    return { gear: gearPublic(updated), success: true, player: await fullPlayer(player.id), serverTime: new Date().toISOString() };
+    // affectedLoadoutSlots 必须始终返回：客户端在强化成功后无条件读取该数组，
+    // 缺字段会抛 TypeError，弹窗就会显示「无法连接服务器」（强化其实已经成功）。
+    return {
+      gear: gearPublic(updated),
+      success: true,
+      player: await fullPlayer(player.id),
+      affectedLoadoutSlots: gear.isEquipped ? [gear.equippedSlot ?? gear.slot] : [],
+      serverTime: new Date().toISOString(),
+    };
   });
 
   app.post('/api/inventory/gear/:gearId/reroll', async (req, reply) => {
@@ -534,7 +594,14 @@ export async function registerInventoryRoutes(app: FastifyInstance) {
       await tx.update(schema.gearItems).set({ upgradeLevel: gear.upgradeLevel + 1, updatedAt: new Date() }).where(eq(schema.gearItems.id, gear.id));
     });
     const updated = (await db.select().from(schema.gearItems).where(eq(schema.gearItems.id, gear.id)))[0];
-    return { gear: gearPublic(updated), success: true, player: await fullPlayer(player.id), serverTime: new Date().toISOString() };
+    return {
+      gear: gearPublic(updated),
+      success: true,
+      player: await fullPlayer(player.id),
+      // 同 /api/inventory/gear/:gearId/upgrade：客户端依赖该字段，缺失会导致强化后误报网络错误。
+      affectedLoadoutSlots: gear.isEquipped ? [gear.equippedSlot ?? gear.slot] : [],
+      serverTime: new Date().toISOString(),
+    };
   });
   app.post('/api/gear/:gearId/reforge', async (req, reply) => {
     const player = await requireAuth(req, reply);
@@ -834,7 +901,21 @@ const INVENTORY_ITEMS = [
   { itemId: 'mythic_gear_crystal', name: '神话结晶', description: '分解同档装备获得，用于装备破限与魔法石培养，可在道具市场交易。', definitionVersion: 'v1', imagePath: '/items/mythic-gear-crystal.webp', category: 'material', marketSellerFeeBasisPoints: 1500, openReward: null },
   { itemId: 'exotic_gear_crystal', name: '奇异结晶', description: '分解同档装备获得，用于装备破限与魔法石培养，可在道具市场交易。', definitionVersion: 'v1', imagePath: '/items/exotic-gear-crystal.webp', category: 'material', marketSellerFeeBasisPoints: 1500, openReward: null },
   { itemId: 'relic_fragment_gift_box', name: '遗物碎片礼盒', description: '开启后固定获得 800 遗物和 80 奥秘碎片。', definitionVersion: 'v2', imagePath: '/items/relic-fragment-gift-box.webp', category: 'consumable', marketSellerFeeBasisPoints: 1800, openReward: { relics: 800, fragments: 80 } },
+  { itemId: 'arcane_guide', name: '奥秘指引', description: '使用后，接下来的一次抛竿必定钓上奥秘品质鱼获（当前地图需存在奥秘鱼）。由管理员发放，可在道具市场交易。', definitionVersion: 'v1', imagePath: '/items/arcane-guide.webp', category: 'consumable', marketSellerFeeBasisPoints: 2000, openReward: { relics: 0, fragments: 0 }, usable: true, effect: { kind: 'next_cast_arcane' as const, chargesPerUse: 1 } },
+  ...BOSS_COLLECTIONS.flatMap((boss) => boss.collectibles.map((item) => ({
+    itemId: item.id,
+    name: item.name,
+    description: item.description,
+    definitionVersion: 'v1',
+    imagePath: item.imagePath,
+    category: 'world_boss_collectible',
+    marketSellerFeeBasisPoints: 1500,
+    openReward: null,
+  }))),
 ];
+
+export const ARCANE_GUIDE_ITEM_ID = 'arcane_guide';
+
 
 async function loadItemCounts(playerId: string): Promise<Record<string, number>> {
   const row = (await db.select().from(schema.globalSettings).where(eq(schema.globalSettings.key, `player-items:${playerId}`)))[0];
@@ -1091,8 +1172,8 @@ interface FishInventorySettings {
   masteryUnlockedFishIds: string[];
 }
 
-async function loadFishInventorySettings(playerId: string): Promise<FishInventorySettings> {
-  const row = (await db.select().from(schema.globalSettings).where(eq(schema.globalSettings.key, `fish-inventory-settings:${playerId}`)))[0];
+async function loadFishInventorySettings(playerId: string, conn: any = db): Promise<FishInventorySettings> {
+  const row = (await conn.select().from(schema.globalSettings).where(eq(schema.globalSettings.key, `fish-inventory-settings:${playerId}`)))[0];
   const raw = row?.value && typeof row.value === 'object' ? (row.value as Record<string, unknown>) : null;
   return {
     autoLockMasteryFish: raw?.autoLockMasteryFish === true,
@@ -1108,11 +1189,11 @@ async function saveFishInventorySettings(playerId: string, settings: FishInvento
     .onConflictDoUpdate({ target: schema.globalSettings.key, set: { value: settings, updatedAt: new Date() } });
 }
 
-async function loadFishMasteryProtection(playerId: string) {
-  const [settings, targets, progressRows] = await Promise.all([
-    loadFishInventorySettings(playerId),
-    db.select().from(schema.masteryTargets).orderBy(asc(schema.masteryTargets.biomeId), asc(schema.masteryTargets.levelIndex)),
-    db.select().from(schema.playerMasteryProgress).where(eq(schema.playerMasteryProgress.playerId, playerId)),
+export async function loadFishMasteryProtection(playerId: string, conn: any = db) {
+  const [settings, targets, progressRows]: [FishInventorySettings, (typeof schema.masteryTargets.$inferSelect)[], (typeof schema.playerMasteryProgress.$inferSelect)[]] = await Promise.all([
+    loadFishInventorySettings(playerId, conn),
+    loadPlayerMasteryTargets(playerId, conn),
+    conn.select().from(schema.playerMasteryProgress).where(eq(schema.playerMasteryProgress.playerId, playerId)),
   ]);
   const progressMap = new Map(progressRows.map((row) => [row.targetId, row]));
   const activeMasteryFishIds = new Set<string>();
@@ -1128,17 +1209,21 @@ async function loadFishMasteryProtection(playerId: string) {
   const unlockedSet = new Set(settings.masteryUnlockedFishIds);
   return {
     settings,
+    activeMasteryFishIds,
     isMasteryLocked: (fishId: string) =>
       settings.autoLockMasteryFish && activeMasteryFishIds.has(fishId) && !unlockedSet.has(fishId),
   };
 }
 
 async function fishInventory(playerId: string) {
-  const [rows, fishDefs, masteryProtection] = await Promise.all([
+  const [rows, fishDefs, masteryProtection, settings] = await Promise.all([
     db.select().from(schema.playerInventoryFish).where(eq(schema.playerInventoryFish.playerId, playerId)),
     db.select().from(schema.fish),
     loadFishMasteryProtection(playerId),
+    db.select().from(schema.globalSettings).where(eq(schema.globalSettings.key, `reincarnation:${playerId}`)),
   ]);
+  const effects = reincarnationTalentEffects(((settings[0]?.value as any)?.ranks) ?? { origin: 1 });
+  const npcPriceMultiplier = 1 + Math.max(0, Number(effects.npc_fish_price ?? 0)) / 100;
   const defMap = new Map(fishDefs.map((fish) => [fish.id, fish]));
   const fish = rows
     .filter((row) => row.quantity > 0)
@@ -1159,6 +1244,7 @@ async function fishInventory(playerId: string) {
         sellPrice,
         totalSellValue: sellPrice * row.quantity,
         titanValueSummary: null,
+        ...(hasFishTitanValue(def?.rarity ?? '') ? fishTitanValueSummary(row.titanValues, row.quantity, sellPrice, npcPriceMultiplier) : {}),
         isLocked: isManuallyLocked || isMasteryLocked,
         isManuallyLocked,
         isMasteryLocked,

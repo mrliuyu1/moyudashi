@@ -5,10 +5,14 @@ import { reincarnationConfigVersion, reincarnationEffectiveLevel, reincarnationL
 import { ensureMagicStoneTx } from '../services/magicStone.js';
 import { and, asc, desc, eq, sql } from 'drizzle-orm';
 import { db } from '../db/client.js';
+import { takeFishTitanValuesAfterDebitTx } from '../services/fishTitanValues.js';
 import * as schema from '../db/schema.js';
 import { requireAuth } from '../services/auth.js';
 import { AppError } from '../util/errors.js';
+import { loadConvenienceLighthouse } from '../services/convenienceLighthouse.js';
+import { ensureLighthouseTitles, ownedLighthouseTitleIds } from '../services/lighthouseTitles.js';
 import { buildSession } from './auth.js';
+import { settlePlayerDueCastsNow } from './fishing.js';
 
 const LOTTERY_COST = 1_000_000;
 const LOTTERY_TEN_COST = LOTTERY_COST * 10;
@@ -76,13 +80,14 @@ const rarityNames: Record<string, string> = {
 };
 
 const lotteryCategories: WeightedItem<{ category: LotteryReward['category'] }>[] = [
-  { category: 'fish', weight: 2200 },
-  { category: 'gold', weight: 2000 },
-  { category: 'relic', weight: 2000 },
-  { category: 'chest', weight: 1950 },
-  { category: 'artifact', weight: 800 },
-  { category: 'buff', weight: 1000 },
-  { category: 'title', weight: 50 },
+  // Keep the total at 10,000 and preserve the relative weights of non-title rewards.
+  { category: 'fish', weight: 2200 * 195 / 199 },
+  { category: 'gold', weight: 2000 * 195 / 199 },
+  { category: 'relic', weight: 2000 * 195 / 199 },
+  { category: 'chest', weight: 1950 * 195 / 199 },
+  { category: 'artifact', weight: 800 * 195 / 199 },
+  { category: 'buff', weight: 1000 * 195 / 199 },
+  { category: 'title', weight: 250 },
 ];
 
 const goldRewards: WeightedItem<{ quantity: number }>[] = [
@@ -230,16 +235,31 @@ function advanceLighthouse(state: LighthouseState, contributedGold: number): Lig
 async function saveLighthouseState(state: LighthouseState) {
   await db.insert(schema.globalSettings).values({ key: LOTTERY_SETTING_KEY, value: state })
     .onConflictDoUpdate({ target: schema.globalSettings.key, set: { value: state, updatedAt: new Date() } });
+  await loadConvenienceLighthouse();
 }
 
 async function loadOwnedLighthouseTitleIds(playerId: string): Promise<string[]> {
-  const row = (await db.select().from(schema.globalSettings).where(eq(schema.globalSettings.key, `player-lighthouse-titles:${playerId}`)))[0];
-  return Array.isArray(row?.value) ? row.value.filter((item): item is string => typeof item === 'string') : [];
+  return ownedLighthouseTitleIds(playerId);
 }
 
-async function saveOwnedLighthouseTitleIds(playerId: string, ids: string[]) {
-  await db.insert(schema.globalSettings).values({ key: `player-lighthouse-titles:${playerId}`, value: [...new Set(ids)] })
+async function saveOwnedLighthouseTitleIds(playerId: string, ids: string[], conn: any = db) {
+  await conn.insert(schema.globalSettings).values({ key: `player-lighthouse-titles:${playerId}`, value: [...new Set(ids)] })
     .onConflictDoUpdate({ target: schema.globalSettings.key, set: { value: [...new Set(ids)], updatedAt: new Date() } });
+}
+
+async function ordinaryArtifactPity(playerId: string) {
+  const [counter] = await db.select().from(schema.globalSettings).where(eq(schema.globalSettings.key, `lighthouse-artifact-pity:${playerId}`));
+  const value = (counter?.value as { dryDraws?: unknown } | undefined)?.dryDraws;
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) return value;
+  const draws = await db.select({ rewardType: schema.lighthouseLotteryDraws.rewardType }).from(schema.lighthouseLotteryDraws)
+    .where(and(eq(schema.lighthouseLotteryDraws.playerId, playerId), sql`${schema.lighthouseLotteryDraws.costRelics} <> -1`))
+    .orderBy(desc(schema.lighthouseLotteryDraws.createdAt)).limit(ARTIFACT_PITY_LIMIT);
+  let dry = 0;
+  for (const draw of draws) {
+    if (draw.rewardType === 'artifact' || draw.rewardType === 'artifact_upgrade') break;
+    dry++;
+  }
+  return dry;
 }
 
 async function currentLotteryState(playerId: string) {
@@ -254,7 +274,7 @@ async function currentLotteryState(playerId: string) {
       .from(schema.playerInventoryFish)
       .innerJoin(schema.fish, eq(schema.fish.id, schema.playerInventoryFish.fishId))
       .where(and(eq(schema.playerInventoryFish.playerId, playerId), eq(schema.fish.rarity, 'exotic'), eq(schema.playerInventoryFish.isLocked, false))),
-    db.select().from(schema.playerBuffs).where(sql`${schema.playerBuffs.playerId} = ${playerId} AND ${schema.playerBuffs.endsAt} > now()`),
+    db.select().from(schema.playerBuffs).where(sql`${schema.playerBuffs.playerId} = ${playerId} AND ${schema.playerBuffs.source} = 'lighthouse' AND ${schema.playerBuffs.endsAt} > now()`),
     db.select().from(schema.chests),
     loadOwnedLighthouseTitleIds(playerId),
     loadLighthouseState(),
@@ -274,11 +294,7 @@ async function currentLotteryState(playerId: string) {
     };
   });
   const remainingArtifactLevels = artifacts.reduce((sum, item) => sum + Math.max(0, item.maximumLevel - item.level), 0);
-  let artifactPityDryDraws = 0;
-  for (const draw of draws) {
-    if (draw.rewardType === 'artifact' || draw.rewardType === 'artifact_upgrade') break;
-    artifactPityDryDraws += 1;
-  }
+  const artifactPityDryDraws = await ordinaryArtifactPity(playerId);
   const exoticFishAvailable = exoticRows.reduce((sum, row) => sum + Number(row.quantity ?? 0), 0);
   const totalDraws = Number(drawCountRow[0]?.count ?? draws.length);
   const serverTime = new Date().toISOString();
@@ -304,15 +320,26 @@ async function currentLotteryState(playerId: string) {
       canUseExoticTen: remainingArtifactLevels >= 10 && exoticFishAvailable >= EXOTIC_FISH_PER_DRAW * 10,
     },
     artifacts,
-    buffs: activeBuffs.map((buff) => ({
-      type: buff.buffType,
-      name: buff.buffType === 'experience' ? '经验祝福' : buff.buffType === 'gold' ? '金币祝福' : '竞潮祝福',
-      bonusBasisPoints: buff.bonusBasisPoints,
-      endsAt: buff.endsAt.toISOString(),
-      competitionSecondsRemaining: buff.buffType === 'competition' ? Math.max(0, Math.round((buff.endsAt.getTime() - buff.startsAt.getTime()) / 1000)) : null,
-      isCountdownActive: buff.buffType === 'competition' ? false : true,
-      countdownChangesAt: null,
-    })),
+    buffs: (() => {
+      // 同类同档祝福合并为一条：剩余时长累加（与发放服务的叠加规则一致）
+      const nowMs = Date.now();
+      const grouped = new Map<string, { buffType: string; bonusBasisPoints: number; remainingMs: number }>();
+      for (const buff of activeBuffs) {
+        const key = `${buff.buffType}:${buff.bonusBasisPoints}`;
+        const g = grouped.get(key) ?? { buffType: buff.buffType, bonusBasisPoints: buff.bonusBasisPoints, remainingMs: 0 };
+        g.remainingMs += Math.max(0, buff.endsAt.getTime() - nowMs);
+        grouped.set(key, g);
+      }
+      return [...grouped.values()].map((g) => ({
+        type: g.buffType,
+        name: g.buffType === 'experience' ? '经验祝福' : g.buffType === 'gold' ? '金币祝福' : '竞潮祝福',
+        bonusBasisPoints: g.bonusBasisPoints,
+        endsAt: new Date(nowMs + g.remainingMs).toISOString(),
+        competitionSecondsRemaining: g.buffType === 'competition' ? Math.max(0, Math.round(g.remainingMs / 1000)) : null,
+        isCountdownActive: g.buffType === 'competition' ? false : true,
+        countdownChangesAt: null,
+      }));
+    })(),
     ownedLighthouseTitleIds: ownedTitleIds,
     recentDraws: draws.map((draw, index) => ({
       id: draw.id,
@@ -325,6 +352,7 @@ async function currentLotteryState(playerId: string) {
 }
 
 export async function registerLighthouseRoutes(app: FastifyInstance) {
+  await ensureLighthouseTitles();
   app.get('/api/lighthouse-lottery', async (req, reply) => {
     const player = await requireAuth(req, reply);
     return currentLotteryState(player.id);
@@ -357,7 +385,8 @@ export async function registerLighthouseRoutes(app: FastifyInstance) {
     if (body.useExoticFish) {
       if (!remainingDefs().length) throw new AppError('ARTIFACTS_MAXED', '神器已全部满级，奇异鱼祈愿已关闭。');
       if (player.gold < goldCost) throw new AppError('INSUFFICIENT_GOLD', '金币不足，无法为灯塔提供燃料。');
-      if (remainingDefs().length < count) throw new AppError('INSUFFICIENT_ARTIFACT_LEVELS', '剩余神器等级不足，奇异鱼十连已停用。');
+      const levelsRemaining = remainingDefs().reduce((sum, def) => sum + def.maxLevel - (ownedMap.get(def.id)?.level ?? 0), 0);
+      if (levelsRemaining < count) throw new AppError('INSUFFICIENT_ARTIFACT_LEVELS', '剩余神器等级不足，奇异鱼十连已停用。');
       const exoticRows = await db.select({
         fishId: schema.playerInventoryFish.fishId,
         quantity: schema.playerInventoryFish.quantity,
@@ -381,9 +410,12 @@ export async function registerLighthouseRoutes(app: FastifyInstance) {
       await db.transaction(async (tx) => {
         await tx.update(schema.players).set({ gold: sql`${schema.players.gold} - ${goldCost}` }).where(eq(schema.players.id, player.id));
         for (const [fishId, amount] of toConsume) {
-          await tx.update(schema.playerInventoryFish)
+          const [deducted] = await tx.update(schema.playerInventoryFish)
             .set({ quantity: sql`${schema.playerInventoryFish.quantity} - ${amount}` })
-            .where(and(eq(schema.playerInventoryFish.playerId, player.id), eq(schema.playerInventoryFish.fishId, fishId)));
+            .where(and(eq(schema.playerInventoryFish.playerId, player.id), eq(schema.playerInventoryFish.fishId, fishId),
+              eq(schema.playerInventoryFish.isLocked, false), sql`${schema.playerInventoryFish.quantity} >= ${amount}`)).returning();
+          if (!deducted) throw new AppError('INSUFFICIENT_EXOTIC_FISH', '可消耗奇异鱼数量已变化，请刷新后重试。');
+          await takeFishTitanValuesAfterDebitTx(tx, player.id, fishId, amount);
         }
         for (let index = 0; index < count; index += 1) {
           const candidates = remainingDefs();
@@ -405,15 +437,8 @@ export async function registerLighthouseRoutes(app: FastifyInstance) {
       await saveLighthouseState(nextLighthouseState);
     } else {
       if (player.gold < goldCost) throw new AppError('INSUFFICIENT_GOLD', '金币不足，无法为灯塔提供燃料。');
-      const [chestRows, allDraws] = await Promise.all([
-        db.select().from(schema.chests),
-        db.select({ rewardType: schema.lighthouseLotteryDraws.rewardType }).from(schema.lighthouseLotteryDraws).where(eq(schema.lighthouseLotteryDraws.playerId, player.id)).orderBy(desc(schema.lighthouseLotteryDraws.createdAt)),
-      ]);
-      let pityDry = 0;
-      for (const draw of allDraws) {
-        if (draw.rewardType === 'artifact' || draw.rewardType === 'artifact_upgrade') break;
-        pityDry += 1;
-      }
+      const chestRows = await db.select().from(schema.chests);
+      let pityDry = await ordinaryArtifactPity(player.id);
       let fishAdded = 0;
       let goldAdded = 0;
       let relicsAdded = 0;
@@ -468,7 +493,7 @@ export async function registerLighthouseRoutes(app: FastifyInstance) {
             reward = { category: 'artifact', id: def.id, name: def.name, level };
             pityDry = 0;
           }
-          if (category !== 'artifact') pityDry += 1;
+          if (category !== 'artifact' && remainingDefs().length > 0) pityDry += 1;
           rewards.push({ reward });
           await tx.insert(schema.lighthouseLotteryDraws).values({
             playerId: player.id,
@@ -509,13 +534,15 @@ export async function registerLighthouseRoutes(app: FastifyInstance) {
             durationSeconds: buff.durationSeconds,
           });
         }
+        if (consumedTitle) await saveOwnedLighthouseTitleIds(player.id, [...ownedTitles], tx);
+        await tx.insert(schema.globalSettings).values({ key: `lighthouse-artifact-pity:${player.id}`, value: { dryDraws: pityDry } })
+          .onConflictDoUpdate({ target: schema.globalSettings.key, set: { value: { dryDraws: pityDry }, updatedAt: new Date() } });
       });
       const lighthouseState = await loadLighthouseState();
       nextLighthouseState = advanceLighthouse(lighthouseState, goldCost);
       await saveLighthouseState(nextLighthouseState);
     }
 
-    if (consumedTitle) await saveOwnedLighthouseTitleIds(player.id, [...ownedTitles]);
     return { state: await currentLotteryState(player.id), rewards, exoticFishSpent };
   });
 
@@ -787,6 +814,9 @@ async function saveReincarnationSetting(playerId: string, value: ReincarnationSe
 
 async function reincarnationState(playerId: string) {
   await ensureReincarnation(playerId);
+  // 实时预览：先把已经到期但还没结算的抛竿落库，否则页面上的「本轮奥秘鱼 / 鱼获点 / 等级」
+  // 会停在最后一次同步的旧数据上，玩家钓到奥秘鱼后看不到计数的变化。
+  await settlePlayerDueCastsNow(playerId).catch(() => 0);
   const [player, reinc, setting, inventory, fishRows] = await Promise.all([
     db.select().from(schema.players).where(eq(schema.players.id, playerId)),
     db.select().from(schema.playerReincarnations).where(eq(schema.playerReincarnations.playerId, playerId)),

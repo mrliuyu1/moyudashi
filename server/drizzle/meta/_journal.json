@@ -113,6 +113,76 @@
       "when": 1796203568864,
       "tag": "0015_quick_earthquake",
       "breakpoints": true
+    },
+    {
+      "idx": 16,
+      "version": "7",
+      "when": 1796351422941,
+      "tag": "0016_normal_white_tiger",
+      "breakpoints": true
+    },
+    {
+      "idx": 17,
+      "version": "7",
+      "when": 1796355620403,
+      "tag": "0017_tiny_iron_lad",
+      "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "7",
+      "when": 1796458077100,
+      "tag": "0018_personal_tournament_courses",
+      "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "7",
+      "when": 1796462313875,
+      "tag": "0019_guild_daily_taxes",
+      "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "7",
+      "when": 1796605200000,
+      "tag": "0020_weekly_history_indexes",
+      "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "7",
+      "when": 1796610000000,
+      "tag": "0021_barter_order_entries",
+      "breakpoints": true
+    },
+    {
+      "idx": 22,
+      "version": "7",
+      "when": 1796613600000,
+      "tag": "0022_fish_titan_values",
+      "breakpoints": true
+    },
+    {
+      "idx": 23,
+      "version": "7",
+      "when": 1796617200000,
+      "tag": "0023_personal_mastery_fish",
+      "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "7",
+      "when": 1796620800000,
+      "tag": "0024_mastery_reward_rates",
+      "breakpoints": true
+    },
+    {
+      "idx": 25,
+      "version": "7",
+      "when": 1796624400000,
+      "tag": "0025_mastery_gold_purchases",
+      "breakpoints": true
     }
   ]
 }

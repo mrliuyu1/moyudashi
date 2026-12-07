@@ -1,11 +1,12 @@
 import { db } from '../db/client.js';
 import * as schema from '../db/schema.js';
-import { and, eq, gt, sql } from 'drizzle-orm';
+import { and, eq, gt, lte, sql } from 'drizzle-orm';
 import { collapsePlayerBuffs } from './buffs.js';
 import { reincarnationTalentEffects } from './reincarnationTalents.js';
 import { RARITY_XP_MULTIPLIERS, LEVEL_EXP_FORMULA } from '../constants.js';
 import { gearStatsAtLevel } from './gearGeneration.js';
 import { extractMagicStoneBonuses } from './magicStone.js';
+import { MEDAL_STAT_BONUS_CAP, guildTrophyBonusOf } from '../config/tournamentRewards.js';
 
 export type StatBreakdown = {
   base: Record<string, number>;
@@ -36,6 +37,7 @@ export interface FullPlayerContext {
   talents: Record<string, number>;
   trophyIds: string[];
   weeklyMedalIds: string[];
+  personalMedalIds: string[];
   membership: (typeof schema.guildMembers.$inferSelect) | null;
   artifacts: Array<typeof schema.playerArtifacts.$inferSelect & { definition: typeof schema.lighthouseArtifacts.$inferSelect }>;
   reincarnation: typeof schema.playerReincarnations.$inferSelect;
@@ -53,16 +55,18 @@ export async function loadPlayerContext(playerId: string, conn: any = db): Promi
   const membershipRows = await conn.select().from(schema.guildMembers).where(eq(schema.guildMembers.playerId, playerId));
   const nowForBuffs = new Date();
   const buffs = await conn.select().from(schema.playerBuffs).where(and(eq(schema.playerBuffs.playerId, playerId), gt(schema.playerBuffs.endsAt, nowForBuffs)));
-  const globalBuffs = await conn.select().from(schema.globalBuffs).where(gt(schema.globalBuffs.endsAt, nowForBuffs));
+  const globalBuffs = await conn.select().from(schema.globalBuffs).where(and(lte(schema.globalBuffs.startsAt, nowForBuffs), gt(schema.globalBuffs.endsAt, nowForBuffs)));
   const partyMemberRows = await conn.select().from(schema.partyBoatMembers).innerJoin(schema.partyBoats, eq(schema.partyBoatMembers.boatId, schema.partyBoats.id)).where(eq(schema.partyBoatMembers.playerId, playerId));
   const talentRows = await conn.select().from(schema.playerTalents).where(eq(schema.playerTalents.playerId, playerId));
   const trophyRows = await conn.select().from(schema.playerTrophies).where(eq(schema.playerTrophies.playerId, playerId));
   const medalRows = await conn.select().from(schema.playerWeeklyMedals).where(eq(schema.playerWeeklyMedals.playerId, playerId));
+  const personalMedalRows = await conn.select().from(schema.playerPersonalMedals).where(eq(schema.playerPersonalMedals.playerId, playerId));
   const artifactRows = await conn.select().from(schema.playerArtifacts).where(eq(schema.playerArtifacts.playerId, playerId));
-  const [artifactDefs, trophyDefs, weeklyMedalDefs] = await Promise.all([
+  const [artifactDefs, trophyDefs, weeklyMedalDefs, personalMedalDefs] = await Promise.all([
     conn.select().from(schema.lighthouseArtifacts).where(eq(schema.lighthouseArtifacts.isActive, true)),
     conn.select().from(schema.tournamentTrophies),
     conn.select().from(schema.weeklyTournamentMedals),
+    conn.select().from(schema.personalTournamentMedals),
   ]);
   const reincarnationRow = await conn.select().from(schema.playerReincarnations).where(eq(schema.playerReincarnations.playerId, playerId));
   const reincarnationSetting = (await conn.select().from(schema.globalSettings).where(eq(schema.globalSettings.key, `reincarnation:${playerId}`)))[0];
@@ -71,15 +75,18 @@ export async function loadPlayerContext(playerId: string, conn: any = db): Promi
 
   let guild = null;
   let guildTotemsRows: (typeof schema.guildTotems.$inferSelect)[] = [];
+  let guildTrophyRows: (typeof schema.guildTrophies.$inferSelect)[] = [];
   const membership = membershipRows[0] ?? null;
   if (membership) {
     const g = (await conn.select().from(schema.guilds).where(eq(schema.guilds.id, membership.guildId)))[0];
     if (g) {
-      const [ts, gbRows] = await Promise.all([
+      const [ts, gbRows, trophyList] = await Promise.all([
         conn.select().from(schema.guildTotems).where(eq(schema.guildTotems.guildId, g.id)),
         conn.select().from(schema.guildBoosts).where(eq(schema.guildBoosts.guildId, g.id)),
+        conn.select().from(schema.guildTrophies).where(eq(schema.guildTrophies.guildId, g.id)),
       ]);
       guildTotemsRows = ts;
+      guildTrophyRows = trophyList;
       const now = new Date();
       const activeGuildBoosts = gbRows.filter((b: any) => b.isActive && b.endsAt && new Date(b.endsAt) > now);
       const guildBoost = activeGuildBoosts.find((b: any) => b.type === player.currentBiomeId) ?? activeGuildBoosts[0] ?? null;
@@ -104,7 +111,7 @@ export async function loadPlayerContext(playerId: string, conn: any = db): Promi
   const rodStats: Record<string, number> = { strength: 0, intelligence: 0, luck: 0, endurance: 0 };
   if (rodDef && equippedRod) {
     for (const [k, v] of Object.entries(rodDef.statPerLevel ?? {})) {
-      rodStats[k] = (v as number) * Math.max(0, equippedRod.level - 1);
+      rodStats[k] = (v as number) * Math.max(1, equippedRod.level);
     }
   }
 
@@ -119,12 +126,17 @@ export async function loadPlayerContext(playerId: string, conn: any = db): Promi
     magicStoneBonuses.equipmentRanks,
   );
   const trophyBonus = trophyRows.reduce((sum: number, row: any) => sum + (trophyDefs.find((def: any) => def.id === row.trophyId)?.allStatBonus ?? 0), 0);
-  const weeklyMedalBonus = medalRows.reduce((sum: number, row: any) => sum + (weeklyMedalDefs.find((def: any) => def.id === row.medalId)?.allStatBonus ?? 0), 0);
+  const weeklyMedalBonusRaw = medalRows.reduce((sum: number, row: any) => sum + (weeklyMedalDefs.find((def: any) => def.id === row.medalId)?.allStatBonus ?? 0), 0);
+  const personalMedalBonusRaw = personalMedalRows.reduce((sum: number, row: any) => sum + (personalMedalDefs.find((def: any) => def.id === row.medalId)?.allStatBonus ?? 0), 0);
+  // 周赛奖牌与个人赛奖牌的有效全属性累计各自上限 1,000
+  const weeklyMedalBonus = Math.min(MEDAL_STAT_BONUS_CAP, weeklyMedalBonusRaw);
+  const personalMedalBonus = Math.min(MEDAL_STAT_BONUS_CAP, personalMedalBonusRaw);
+  const guildTrophyBonus = guildTrophyRows.reduce((sum: number, row: any) => sum + guildTrophyBonusOf(row.trophyType), 0);
   const allActiveBuffs = [
     ...buffs,
     ...globalBuffs.map((gb: any) => ({ buffType: gb.buffType, bonusBasisPoints: gb.bonusBasisPoints, endsAt: gb.endsAt })),
   ];
-  const stats = computeStats(player, rodStats, gear, allActiveBuffs as any, ownedArtifacts, reincarnation, reincarnationRankEffects, weeklyMedalBonus, trophyBonus, guildTotemsRows, magicStoneBonuses);
+  const stats = computeStats(player, rodStats, gear, allActiveBuffs as any, ownedArtifacts, reincarnation, reincarnationRankEffects, weeklyMedalBonus, personalMedalBonus, trophyBonus, guildTrophyBonus, guildTotemsRows, magicStoneBonuses);
 
   const talentRanks: Record<string, number> = {};
   for (const t of talentRows) talentRanks[t.talentId] = t.rank;
@@ -144,6 +156,7 @@ export async function loadPlayerContext(playerId: string, conn: any = db): Promi
     talents: talentRanks,
     trophyIds: trophyRows.map((t: any) => t.trophyId),
     weeklyMedalIds: medalRows.map((m: any) => m.medalId),
+    personalMedalIds: personalMedalRows.map((m: any) => m.medalId),
     membership,
     artifacts: ownedArtifacts,
     reincarnation,
@@ -161,7 +174,9 @@ function computeStats(
   reincarnation: typeof schema.playerReincarnations.$inferSelect,
   reincarnationRankEffects: Record<string, number>,
   weeklyMedalBonus: number,
+  personalMedalBonus: number,
   trophyBonus: number,
+  guildTrophyBonus: number,
   guildTotems: (typeof schema.guildTotems.$inferSelect)[],
   magicStoneBonuses: ReturnType<typeof extractMagicStoneBonuses>,
 ): StatBreakdown {
@@ -185,11 +200,16 @@ function computeStats(
     gearStats[k] += magicStoneBonuses.flatStats[k] ?? 0;
   }
 
-  const personalTrophyBonuses = { personalTournament: 0, weeklyTournament: weeklyMedalBonus, arcaneSacrifice: trophyBonus };
-  const medalBonus = weeklyMedalBonus + trophyBonus;
+  const personalTrophyBonuses = { personalTournament: personalMedalBonus, weeklyTournament: weeklyMedalBonus, arcaneSacrifice: trophyBonus };
+  const medalBonus = weeklyMedalBonus + personalMedalBonus + trophyBonus;
   const medals = { strength: medalBonus, intelligence: medalBonus, luck: medalBonus, endurance: medalBonus };
   const guildStats = { strength: 0, intelligence: 0, luck: 0, endurance: 0 };
-  const guildTrophies = { strength: 0, intelligence: 0, luck: 0, endurance: 0 };
+  const guildTrophies = {
+    strength: guildTrophyBonus,
+    intelligence: guildTrophyBonus,
+    luck: guildTrophyBonus,
+    endurance: guildTrophyBonus,
+  };
   const artifactStats = { strength: 0, intelligence: 0, luck: 0, endurance: 0 };
   const artifactPctRate = { strength: 0, intelligence: 0, luck: 0, endurance: 0 };
   const reincarnationStats = {
